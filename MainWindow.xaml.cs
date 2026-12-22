@@ -1,43 +1,100 @@
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Shapes;
 using System.Windows.Threading;
 using LibVLCSharp.Shared;
 using Microsoft.Win32;
+using VlcMedia = LibVLCSharp.Shared.Media;
+using VlcPlayer = LibVLCSharp.Shared.MediaPlayer;
 
 namespace CutKaroNative
 {
+    /// <summary>Timeline par ek tukda (clip): source file ka In..Out hissa.</summary>
+    public class EditClip
+    {
+        public string Path;
+        public string Name;
+        public double Src;   // poori file ki length (seconds)
+        public double In;    // source me kahan se
+        public double Out;   // source me kahan tak
+        public double Len { get { return Out - In; } }
+    }
+
+    public class ClipDto
+    {
+        public string Path { get; set; }
+        public double Src { get; set; }
+        public double In { get; set; }
+        public double Out { get; set; }
+    }
+
+    public class ProjectDto
+    {
+        public List<ClipDto> Clips { get; set; } = new List<ClipDto>();
+    }
+
     /// <summary>
-    /// Step 1: sirf yeh saabit karne ke liye ki native (Windows ka apna) tareeke se video isi PC par VLC jitna smooth chalta hai.
-    /// Video seedha VLC ke hardware decode se, ek asli Windows surface par dikhta hai (beech me koi copy ya CPU-drawing nahi).
-    /// Kai file chunne par woh ek ke baad ek (sequence ki tarah) chalti hain.
+    /// Step 3: kaatna aasan banaya.
+    ///  - Har clip par aawaz ki lehar (chauda = aawaz, patla = chuppi), ffmpeg se
+    ///  - Clip ke kinare mouse se kheench kar trim (cursor badal jata hai)
+    ///  - Mouse wheel se timeline bada/chhota (Shift+wheel = aage-peeche), upar ki patti kheench kar scrub
+    ///  - Auto chuppi kaato (shuru/ant ki chuppi), Undo (Ctrl+Z)
+    /// Video ab bhi seedha VLC ki asli surface par chalta hai.
     /// </summary>
     public partial class MainWindow : Window
     {
         private readonly LibVLC _libVLC;
-        private readonly MediaPlayer _mp;
-        private string[] _files = new string[0];
-        private int _idx = -1;
-        private bool _dragging;
-        private readonly DispatcherTimer _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
+        private readonly VlcPlayer _mp;
+        private readonly List<EditClip> _clips = new List<EditClip>();
+        private readonly List<List<EditClip>> _undo = new List<List<EditClip>>();
+        private readonly Dictionary<string, float[]> _peaks = new Dictionary<string, float[]>();
+        private readonly HashSet<string> _peakFail = new HashSet<string>();
+        private readonly DispatcherTimer _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
+
+        private int _cur = -1;      // jo clip VLC me abhi load hai
+        private int _sel = -1;      // timeline par chuna hua clip
+        private double _seqNow;     // sequence me abhi ka samay (seconds)
+        private bool _advancing;
+        private bool _atEnd;
+        private Rectangle _playhead;
+
+        // mouse se kaam
+        private int _drag;          // 0 = kuch nahi, 1 = baayen kinare se trim, 2 = daayen kinare se trim
+        private int _dragIdx;
+        private double _dragStartX, _dragIn, _dragOut;
+        private bool _scrub;
+        private bool _suppressZoom;
+
+        // ffmpeg
+        private string _ffmpegPath = "ffmpeg";
+        private bool _ffmpegOk;
+        private bool _peaksRunning;
 
         public MainWindow()
         {
             InitializeComponent();
             Core.Initialize();
             _libVLC = new LibVLC("--file-caching=600");
-            _mp = new MediaPlayer(_libVLC);
+            _mp = new VlcPlayer(_libVLC);
             _mp.Volume = 80;
 
             Video.Loaded += (s, e) => Video.MediaPlayer = _mp;
 
             // EndReached VLC ke apne thread par aata hai; wahan se player ko seedha mat chhuo
             _mp.EndReached += (s, e) =>
-                ThreadPool.QueueUserWorkItem(_ => Dispatcher.BeginInvoke(new Action(PlayNext)));
+                ThreadPool.QueueUserWorkItem(_ => Dispatcher.BeginInvoke(new Action(AdvanceOnce)));
 
             _timer.Tick += (s, e) => UpdateUi();
             _timer.Start();
@@ -49,6 +106,32 @@ namespace CutKaroNative
                 _mp.Dispose();
                 _libVLC.Dispose();
             };
+
+            RebuildTimeline();
+
+            Task.Run(() =>
+            {
+                FindFfmpeg();
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (!_ffmpegOk) NameText.Text = "ffmpeg nahi mila: aawaz ki lehar nahi dikhegi (ffmpeg PATH me ya ffmpeg.exe app ke saath rakho)";
+                    else ComputeAllPeaks();
+                }));
+            });
+        }
+
+        // ---------------------------------------------------------------- helpers
+
+        private static string F(double v)
+        {
+            return v.ToString("0.###", CultureInfo.InvariantCulture);
+        }
+
+        private static string Fmt(double sec)
+        {
+            if (sec < 0) sec = 0;
+            var ts = TimeSpan.FromSeconds(sec);
+            return ((int)ts.TotalMinutes).ToString("00") + ":" + ts.Seconds.ToString("00");
         }
 
         private static string Natural(string s)
@@ -56,46 +139,750 @@ namespace CutKaroNative
             return Regex.Replace(s, @"\d+", m => m.Value.PadLeft(10, '0'));
         }
 
-        private void OnOpen(object sender, RoutedEventArgs e)
+        private static Brush Br(string hex)
         {
-            var dlg = new OpenFileDialog
-            {
-                Multiselect = true,
-                Filter = "Video/Audio|*.mp4;*.mov;*.mkv;*.avi;*.webm;*.mp3;*.wav;*.m4a|All files|*.*"
-            };
-            if (dlg.ShowDialog() != true) return;
-            _files = dlg.FileNames.OrderBy(f => Natural(f), StringComparer.OrdinalIgnoreCase).ToArray();
-            PlayIndex(0);
+            return (Brush)new BrushConverter().ConvertFromString(hex);
         }
 
-        private void PlayIndex(int i)
+        private double Total()
         {
-            if (i < 0 || i >= _files.Length) return;
-            _idx = i;
-            using (var media = new Media(_libVLC, _files[i], FromType.FromPath))
+            return _clips.Sum(c => c.Len);
+        }
+
+        private double ClipStart(int idx)
+        {
+            double acc = 0;
+            for (int i = 0; i < idx && i < _clips.Count; i++) acc += _clips[i].Len;
+            return acc;
+        }
+
+        private int IndexAt(double t, out double local)
+        {
+            double acc = 0;
+            for (int i = 0; i < _clips.Count; i++)
             {
+                double len = _clips[i].Len;
+                if (t < acc + len || i == _clips.Count - 1)
+                {
+                    local = Math.Max(0, Math.Min(len, t - acc));
+                    return i;
+                }
+                acc += len;
+            }
+            local = 0;
+            return -1;
+        }
+
+        private void StopPlayer()
+        {
+            try { _mp.Stop(); } catch { }
+            _cur = -1;
+            _atEnd = false;
+        }
+
+        // ---------------------------------------------------------------- undo
+
+        private void PushUndo()
+        {
+            _undo.Add(_clips.Select(c => new EditClip { Path = c.Path, Name = c.Name, Src = c.Src, In = c.In, Out = c.Out }).ToList());
+            if (_undo.Count > 100) _undo.RemoveAt(0);
+        }
+
+        private void OnUndo(object sender, RoutedEventArgs e)
+        {
+            if (_undo.Count == 0) { NameText.Text = "Undo ke liye kuch nahi"; return; }
+            var prev = _undo[_undo.Count - 1];
+            _undo.RemoveAt(_undo.Count - 1);
+            _clips.Clear();
+            _clips.AddRange(prev);
+            StopPlayer();
+            if (_sel >= _clips.Count) _sel = _clips.Count - 1;
+            _seqNow = _sel >= 0 ? ClipStart(_sel) : 0;
+            RebuildTimeline();
+            NameText.Text = "Undo ho gaya";
+        }
+
+        // ---------------------------------------------------------------- playback
+
+        private void LoadClip(int idx, double local, bool play)
+        {
+            if (idx < 0 || idx >= _clips.Count) return;
+            _cur = idx;
+            _advancing = false;
+            _atEnd = false;
+            var c = _clips[idx];
+            using (var media = new VlcMedia(_libVLC, c.Path, FromType.FromPath))
+            {
+                media.AddOption(":start-time=" + F(c.In + local));
+                media.AddOption(":stop-time=" + F(c.Out));
+                if (!play) media.AddOption(":start-paused");
                 _mp.Play(media);
             }
+            _seqNow = ClipStart(idx) + local;
         }
 
-        private void PlayNext()
+        private void AdvanceOnce()
         {
-            if (_idx + 1 < _files.Length) PlayIndex(_idx + 1);
-        }
-
-        private void OnPrev(object sender, RoutedEventArgs e)
-        {
-            if (_idx > 0) PlayIndex(_idx - 1);
-        }
-
-        private void OnNext(object sender, RoutedEventArgs e)
-        {
-            PlayNext();
+            if (_advancing) return;
+            _advancing = true;
+            if (_cur >= 0 && _cur + 1 < _clips.Count)
+            {
+                _sel = _cur + 1;
+                LoadClip(_cur + 1, 0, true);
+                RebuildTimeline();
+            }
+            else
+            {
+                _atEnd = true;
+                try { _mp.Stop(); } catch { }
+            }
         }
 
         private void OnPlayPause(object sender, RoutedEventArgs e)
         {
+            if (_clips.Count == 0) return;
+            if (_cur < 0 || _atEnd)
+            {
+                double local;
+                int start = _atEnd ? 0 : IndexAt(_seqNow, out local);
+                if (start < 0) start = 0;
+                double off = 0;
+                if (!_atEnd) IndexAt(_seqNow, out off);
+                _sel = start;
+                LoadClip(start, off, true);
+                RebuildTimeline();
+                return;
+            }
             if (_mp.IsPlaying) _mp.Pause(); else _mp.Play();
+        }
+
+        private void OnPrev(object sender, RoutedEventArgs e)
+        {
+            if (_clips.Count == 0) return;
+            int i = Math.Max(0, (_cur < 0 ? _sel : _cur) - 1);
+            _sel = i;
+            LoadClip(i, 0, _mp.IsPlaying);
+            RebuildTimeline();
+        }
+
+        private void OnNext(object sender, RoutedEventArgs e)
+        {
+            if (_clips.Count == 0) return;
+            int i = Math.Min(_clips.Count - 1, (_cur < 0 ? _sel : _cur) + 1);
+            if (i < 0) i = 0;
+            _sel = i;
+            LoadClip(i, 0, _mp.IsPlaying);
+            RebuildTimeline();
+        }
+
+        private void SeekSeq(double t)
+        {
+            if (_clips.Count == 0) return;
+            t = Math.Max(0, Math.Min(Total() - 0.05, t));
+            double local;
+            int idx = IndexAt(t, out local);
+            if (idx < 0) return;
+            _sel = idx;
+            bool play = _mp.IsPlaying;
+            if (idx == _cur && !_atEnd)
+            {
+                _mp.Time = (long)((_clips[idx].In + local) * 1000.0);
+                _seqNow = t;
+            }
+            else
+            {
+                LoadClip(idx, local, play);
+            }
+            RebuildTimeline();
+        }
+
+        // ---------------------------------------------------------------- timeline drawing
+
+        private void RebuildTimeline()
+        {
+            if (Tl == null || Zoom == null) return;
+            Tl.Children.Clear();
+            double pps = Zoom.Value;
+            double x = 0;
+
+            for (int i = 0; i < _clips.Count; i++)
+            {
+                var c = _clips[i];
+                double w = Math.Max(3, c.Len * pps);
+                var box = new Border
+                {
+                    Width = Math.Max(2, w - 1),
+                    Height = 62,
+                    Background = Br(i == _sel ? "#3D7DB3" : (i % 2 == 0 ? "#35506B" : "#2C4259")),
+                    BorderBrush = Br(i == _sel ? "#FFEB3B" : "#0E1318"),
+                    BorderThickness = new Thickness(i == _sel ? 2 : 1),
+                    CornerRadius = new CornerRadius(3),
+                    ClipToBounds = true,
+                    IsHitTestVisible = false
+                };
+                box.Child = new TextBlock
+                {
+                    Text = c.Name + "  " + Fmt(c.Len),
+                    Foreground = Brushes.White,
+                    FontSize = 11,
+                    Margin = new Thickness(4, 1, 2, 2),
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    VerticalAlignment = VerticalAlignment.Top
+                };
+                Canvas.SetLeft(box, x);
+                Canvas.SetTop(box, 30);
+                Tl.Children.Add(box);
+
+                // aawaz ki lehar
+                float[] pk;
+                if (w >= 6 && _peaks.TryGetValue(c.Path, out pk))
+                {
+                    var geo = BuildWave(pk, c, pps, w - 2, 44);
+                    if (geo != null)
+                    {
+                        var wp = new System.Windows.Shapes.Path
+                        {
+                            Data = geo,
+                            Fill = Br(i == _sel ? "#DFF3FF" : "#8FC9F0"),
+                            IsHitTestVisible = false
+                        };
+                        Canvas.SetLeft(wp, x + 1);
+                        Canvas.SetTop(wp, 46);
+                        Tl.Children.Add(wp);
+                    }
+                }
+
+                x += c.Len * pps;
+            }
+
+            // samay ki patti (ruler)
+            double step = 300;
+            foreach (double cand in new double[] { 1, 2, 5, 10, 15, 30, 60, 120, 300 })
+            {
+                if (cand * pps >= 60) { step = cand; break; }
+            }
+            for (double s = 0; s <= x / pps + step; s += step)
+            {
+                var tick = new Rectangle { Width = 1, Height = 10, Fill = Br("#8899AA"), IsHitTestVisible = false };
+                Canvas.SetLeft(tick, s * pps);
+                Canvas.SetTop(tick, 18);
+                Tl.Children.Add(tick);
+                var lab = new TextBlock { Text = Fmt(s), Foreground = Br("#8899AA"), FontSize = 10, IsHitTestVisible = false };
+                Canvas.SetLeft(lab, s * pps + 3);
+                Canvas.SetTop(lab, 2);
+                Tl.Children.Add(lab);
+            }
+
+            Tl.Width = Math.Max(x + 300, 800);
+
+            _playhead = new Rectangle { Width = 2, Height = 100, Fill = Brushes.Red, IsHitTestVisible = false };
+            Tl.Children.Add(_playhead);
+            UpdatePlayhead(false);
+        }
+
+        /// <summary>Clip ke hisse ki aawaz ki lehar: chauda = aawaz, patla = chuppi.</summary>
+        private static StreamGeometry BuildWave(float[] pk, EditClip c, double pps, double width, double height)
+        {
+            int cols = (int)Math.Max(1, Math.Floor(width));
+            int stepPx = cols > 3000 ? (int)Math.Ceiling(cols / 3000.0) : 1;
+            double mid = height / 2.0;
+            var top = new List<Point>();
+            var bot = new List<Point>();
+            for (int px = 0; px < cols; px += stepPx)
+            {
+                double t0 = c.In + px / pps;
+                double t1 = c.In + (px + stepPx) / pps;
+                int b0 = (int)(t0 * 100.0);
+                int b1 = (int)(t1 * 100.0);
+                if (b0 >= pk.Length) break;
+                if (b1 >= pk.Length) b1 = pk.Length - 1;
+                if (b1 < b0) b1 = b0;
+                float m = 0;
+                for (int b = b0; b <= b1; b++) if (pk[b] > m) m = pk[b];
+                double a = Math.Min(1.0, m * 3.0);
+                double h = Math.Max(0.6, a * mid);
+                top.Add(new Point(px, mid - h));
+                bot.Add(new Point(px, mid + h));
+            }
+            if (top.Count < 2) return null;
+            bot.Reverse();
+            var g = new StreamGeometry();
+            using (var ctx = g.Open())
+            {
+                ctx.BeginFigure(top[0], true, true);
+                ctx.PolyLineTo(top.Skip(1).ToList(), true, false);
+                ctx.PolyLineTo(bot, true, false);
+            }
+            g.Freeze();
+            return g;
+        }
+
+        private void UpdatePlayhead(bool follow)
+        {
+            if (_playhead == null || Zoom == null) return;
+            double px = _seqNow * Zoom.Value;
+            Canvas.SetLeft(_playhead, px);
+            if (follow)
+            {
+                double off = TlScroll.HorizontalOffset;
+                double vw = TlScroll.ViewportWidth;
+                if (px > off + vw - 30 || px < off)
+                    TlScroll.ScrollToHorizontalOffset(Math.Max(0, px - vw * 0.2));
+            }
+        }
+
+        // ---------------------------------------------------------------- mouse on timeline
+
+        /// <summary>Mouse clip ke kinare ke paas hai? 1 = baayen kinara, 2 = daayen kinara, 0 = nahi.</summary>
+        private int EdgeAt(double mx, double my, out int idx)
+        {
+            idx = -1;
+            if (my < 30 || my > 92) return 0;
+            double pps = Zoom.Value;
+            double x = 0;
+            for (int i = 0; i < _clips.Count; i++)
+            {
+                double x0 = x;
+                double x1 = x + _clips[i].Len * pps;
+                if (mx <= x1 && x1 - mx <= 6) { idx = i; return 2; }
+                if (mx >= x0 && mx - x0 <= 6) { idx = i; return 1; }
+                x = x1;
+            }
+            return 0;
+        }
+
+        private void TlDown(object sender, MouseButtonEventArgs e)
+        {
+            var p = e.GetPosition(Tl);
+            double pps = Zoom.Value;
+            if (p.Y < 28)
+            {
+                // upar ki patti: kheenchkar scrub
+                _scrub = true;
+                _seqNow = Math.Max(0, Math.Min(Total(), p.X / pps));
+                UpdatePlayhead(false);
+                Tl.CaptureMouse();
+                return;
+            }
+            int idx;
+            int edge = EdgeAt(p.X, p.Y, out idx);
+            if (edge != 0)
+            {
+                PushUndo();
+                if (_mp.IsPlaying) _mp.Pause();
+                _drag = edge;
+                _dragIdx = idx;
+                _dragStartX = p.X;
+                _dragIn = _clips[idx].In;
+                _dragOut = _clips[idx].Out;
+                _sel = idx;
+                Tl.CaptureMouse();
+                return;
+            }
+            SeekSeq(p.X / pps);
+        }
+
+        private void TlMove(object sender, MouseEventArgs e)
+        {
+            var p = e.GetPosition(Tl);
+            double pps = Zoom.Value;
+            if (_scrub)
+            {
+                _seqNow = Math.Max(0, Math.Min(Total(), p.X / pps));
+                UpdatePlayhead(false);
+                return;
+            }
+            if (_drag != 0)
+            {
+                var c = _clips[_dragIdx];
+                double dt = (p.X - _dragStartX) / pps;
+                if (_drag == 1) c.In = Math.Max(0, Math.Min(_dragOut - 0.1, _dragIn + dt));
+                else c.Out = Math.Max(_dragIn + 0.1, Math.Min(c.Src, _dragOut + dt));
+                _cur = -1;
+                RebuildTimeline();
+                NameText.Text = c.Name + "   In " + F(c.In) + "s   Out " + F(c.Out) + "s   Lambai " + F(c.Len) + "s";
+                return;
+            }
+            int idx;
+            int edge = EdgeAt(p.X, p.Y, out idx);
+            Tl.Cursor = p.Y < 28 ? Cursors.Hand : (edge != 0 ? Cursors.SizeWE : Cursors.Arrow);
+        }
+
+        private void TlUp(object sender, MouseButtonEventArgs e)
+        {
+            if (_scrub)
+            {
+                _scrub = false;
+                Tl.ReleaseMouseCapture();
+                SeekSeq(_seqNow);
+                return;
+            }
+            if (_drag != 0)
+            {
+                _drag = 0;
+                Tl.ReleaseMouseCapture();
+                _atEnd = false;
+                _seqNow = ClipStart(_dragIdx);
+                RebuildTimeline();
+            }
+        }
+
+        private void TlLeave(object sender, MouseEventArgs e)
+        {
+            if (_drag == 0 && !_scrub) Tl.Cursor = Cursors.Arrow;
+        }
+
+        /// <summary>Wheel = zoom (mouse ke neeche ka samay wahin tikta hai); Shift+wheel = aage-peeche.</summary>
+        private void OnTlWheel(object sender, MouseWheelEventArgs e)
+        {
+            if (Keyboard.Modifiers == ModifierKeys.Shift)
+            {
+                TlScroll.ScrollToHorizontalOffset(TlScroll.HorizontalOffset - e.Delta);
+                e.Handled = true;
+                return;
+            }
+            double mouseX = e.GetPosition(TlScroll).X;
+            double tUnder = (TlScroll.HorizontalOffset + mouseX) / Zoom.Value;
+            double f = e.Delta > 0 ? 1.2 : 1.0 / 1.2;
+            double nz = Math.Max(Zoom.Minimum, Math.Min(Zoom.Maximum, Zoom.Value * f));
+            _suppressZoom = true;
+            Zoom.Value = nz;
+            _suppressZoom = false;
+            RebuildTimeline();
+            TlScroll.UpdateLayout();
+            TlScroll.ScrollToHorizontalOffset(Math.Max(0, tUnder * nz - mouseX));
+            e.Handled = true;
+        }
+
+        private void OnZoom(object sender, RoutedPropertyChangedEventArgs<double> e)
+        {
+            if (_suppressZoom) return;
+            RebuildTimeline();
+        }
+
+        // ---------------------------------------------------------------- editing
+
+        private async void OnAdd(object sender, RoutedEventArgs e)
+        {
+            var dlg = new OpenFileDialog
+            {
+                Multiselect = true,
+                Filter = "Video|*.mp4;*.mov;*.mkv;*.avi;*.webm|All files|*.*"
+            };
+            if (dlg.ShowDialog() != true) return;
+            var files = dlg.FileNames.OrderBy(f => Natural(f), StringComparer.OrdinalIgnoreCase).ToArray();
+            NameText.Text = "Files padh raha hun...";
+            PushUndo();
+            int added = 0;
+            foreach (var f in files)
+            {
+                double dur = await GetDuration(f);
+                if (dur <= 0.2) continue;
+                _clips.Add(new EditClip
+                {
+                    Path = f,
+                    Name = System.IO.Path.GetFileName(f),
+                    Src = dur,
+                    In = 0,
+                    Out = dur
+                });
+                added++;
+            }
+            if (_sel < 0 && _clips.Count > 0) _sel = 0;
+            RebuildTimeline();
+            NameText.Text = added + " clip jude. Kul " + _clips.Count + " clip, " + Fmt(Total());
+            ComputeAllPeaks();
+        }
+
+        private async Task<double> GetDuration(string path)
+        {
+            try
+            {
+                using (var m = new VlcMedia(_libVLC, path, FromType.FromPath))
+                {
+                    await m.Parse(MediaParseOptions.ParseLocal);
+                    return m.Duration / 1000.0;
+                }
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
+        private void OnSplit(object sender, RoutedEventArgs e)
+        {
+            if (_clips.Count == 0) return;
+            double local;
+            int idx = IndexAt(_seqNow, out local);
+            if (idx < 0) return;
+            var c = _clips[idx];
+            if (local < 0.2 || local > c.Len - 0.2) return;
+            PushUndo();
+            var b = new EditClip
+            {
+                Path = c.Path,
+                Name = c.Name,
+                Src = c.Src,
+                In = c.In + local,
+                Out = c.Out
+            };
+            c.Out = c.In + local;
+            _clips.Insert(idx + 1, b);
+            if (_cur > idx) _cur++;
+            _sel = idx + 1;
+            RebuildTimeline();
+        }
+
+        private void OnDelete(object sender, RoutedEventArgs e)
+        {
+            if (_sel < 0 || _sel >= _clips.Count) return;
+            PushUndo();
+            _clips.RemoveAt(_sel);
+            StopPlayer();
+            if (_sel >= _clips.Count) _sel = _clips.Count - 1;
+            _seqNow = _sel >= 0 ? ClipStart(_sel) : 0;
+            RebuildTimeline();
+        }
+
+        private void OnMoveLeft(object sender, RoutedEventArgs e)
+        {
+            MoveSelected(-1);
+        }
+
+        private void OnMoveRight(object sender, RoutedEventArgs e)
+        {
+            MoveSelected(1);
+        }
+
+        private void MoveSelected(int dir)
+        {
+            int j = _sel + dir;
+            if (_sel < 0 || j < 0 || j >= _clips.Count) return;
+            PushUndo();
+            var tmp = _clips[_sel];
+            _clips[_sel] = _clips[j];
+            _clips[j] = tmp;
+            _sel = j;
+            StopPlayer();
+            _seqNow = ClipStart(_sel);
+            RebuildTimeline();
+        }
+
+        // ---------------------------------------------------------------- auto chuppi kaato
+
+        private int AutoTrim(EditClip c, float[] pk)
+        {
+            float thr = (float)(SilSlider.Value / 100.0);
+            int b0 = Math.Max(0, (int)(c.In * 100.0));
+            int b1 = Math.Min(pk.Length - 1, (int)(c.Out * 100.0));
+            int first = -1, last = -1;
+            for (int b = b0; b <= b1; b++)
+            {
+                if (pk[b] > thr)
+                {
+                    if (first < 0) first = b;
+                    last = b;
+                }
+            }
+            if (first < 0) return 2; // poori clip chuppi
+            double newIn = Math.Max(c.In, first / 100.0 - 0.12);
+            double newOut = Math.Min(c.Out, (last + 1) / 100.0 + 0.25);
+            if (newOut - newIn < 0.3) return 0;
+            bool changed = newIn > c.In + 0.01 || newOut < c.Out - 0.01;
+            c.In = newIn;
+            c.Out = newOut;
+            return changed ? 1 : 0;
+        }
+
+        private void ApplyAutoTrim(int[] idxs)
+        {
+            if (!_ffmpegOk) { NameText.Text = "Auto chuppi ke liye ffmpeg chahiye (nahi mila)"; return; }
+            if (idxs.Length == 0) { NameText.Text = "Pehle koi clip chuno"; return; }
+            PushUndo();
+            int changed = 0, noPeaks = 0, silent = 0;
+            foreach (int i in idxs)
+            {
+                var c = _clips[i];
+                float[] pk;
+                if (!_peaks.TryGetValue(c.Path, out pk)) { noPeaks++; continue; }
+                int r = AutoTrim(c, pk);
+                if (r == 1) changed++;
+                else if (r == 2) silent++;
+            }
+            StopPlayer();
+            _seqNow = _sel >= 0 ? ClipStart(_sel) : 0;
+            RebuildTimeline();
+            NameText.Text = changed + " clip ki chuppi kati" + (silent > 0 ? ", " + silent + " clip poori chuppi (chhodi)" : "")
+                + (noPeaks > 0 ? ", " + noPeaks + " ki lehar abhi ban rahi hai (thodi der baad dobara)" : "")
+                + ".  Galat lage to Undo (Ctrl+Z).";
+        }
+
+        private void OnAutoTrimSel(object sender, RoutedEventArgs e)
+        {
+            ApplyAutoTrim(_sel >= 0 && _sel < _clips.Count ? new int[] { _sel } : new int[0]);
+        }
+
+        private void OnAutoTrimAll(object sender, RoutedEventArgs e)
+        {
+            ApplyAutoTrim(Enumerable.Range(0, _clips.Count).ToArray());
+        }
+
+        // ---------------------------------------------------------------- aawaz ki lehar (ffmpeg)
+
+        private void FindFfmpeg()
+        {
+            var cands = new List<string>();
+            string local = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ffmpeg.exe");
+            if (File.Exists(local)) cands.Add(local);
+            cands.Add("ffmpeg");
+            foreach (var c in cands)
+            {
+                try
+                {
+                    var psi = new ProcessStartInfo(c, "-version")
+                    {
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        CreateNoWindow = true
+                    };
+                    using (var p = Process.Start(psi))
+                    {
+                        p.StandardOutput.ReadToEnd();
+                        p.WaitForExit(3000);
+                        if (p.ExitCode == 0)
+                        {
+                            _ffmpegPath = c;
+                            _ffmpegOk = true;
+                            return;
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        private async void ComputeAllPeaks()
+        {
+            if (_peaksRunning || !_ffmpegOk) return;
+            _peaksRunning = true;
+            try
+            {
+                while (true)
+                {
+                    string next = _clips.Select(c => c.Path).FirstOrDefault(p => !_peaks.ContainsKey(p) && !_peakFail.Contains(p));
+                    if (next == null) break;
+                    float[] pk = await Task.Run(() => ComputePeaksSync(next));
+                    if (pk == null) _peakFail.Add(next); else _peaks[next] = pk;
+                    RebuildTimeline();
+                }
+            }
+            finally
+            {
+                _peaksRunning = false;
+            }
+        }
+
+        /// <summary>Har 10 ms ka sabse bada aawaz-star (0..1). ffmpeg se 8 kHz mono nikalta hai.</summary>
+        private float[] ComputePeaksSync(string path)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo(_ffmpegPath, "-v error -nostdin -i \"" + path + "\" -vn -ac 1 -ar 8000 -f s16le -")
+                {
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
+                };
+                using (var p = Process.Start(psi))
+                {
+                    p.ErrorDataReceived += (s, e) => { };
+                    p.BeginErrorReadLine();
+                    byte[] data;
+                    using (var ms = new MemoryStream())
+                    {
+                        p.StandardOutput.BaseStream.CopyTo(ms);
+                        data = ms.ToArray();
+                    }
+                    p.WaitForExit(3000);
+                    int n = data.Length / 2;
+                    int bins = n / 80; // 8000 Hz par 80 sample = 10 ms
+                    if (bins <= 0) return null;
+                    var res = new float[bins];
+                    for (int b = 0; b < bins; b++)
+                    {
+                        int m = 0;
+                        for (int k = 0; k < 80; k++)
+                        {
+                            int i = (b * 80 + k) * 2;
+                            int v = (short)(data[i] | (data[i + 1] << 8));
+                            if (v < 0) v = -v;
+                            if (v > m) m = v;
+                        }
+                        res[b] = m / 32768f;
+                    }
+                    return res;
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        // ---------------------------------------------------------------- save / load / keys
+
+        private void OnSave(object sender, RoutedEventArgs e)
+        {
+            var dlg = new SaveFileDialog { Filter = "CutKaro project|*.cutkaro2", DefaultExt = ".cutkaro2" };
+            if (dlg.ShowDialog() != true) return;
+            var dto = new ProjectDto();
+            foreach (var c in _clips)
+                dto.Clips.Add(new ClipDto { Path = c.Path, Src = c.Src, In = c.In, Out = c.Out });
+            File.WriteAllText(dlg.FileName, JsonSerializer.Serialize(dto, new JsonSerializerOptions { WriteIndented = true }));
+            NameText.Text = "Save ho gaya: " + dlg.FileName;
+        }
+
+        private void OnLoad(object sender, RoutedEventArgs e)
+        {
+            var dlg = new OpenFileDialog { Filter = "CutKaro project|*.cutkaro2" };
+            if (dlg.ShowDialog() != true) return;
+            ProjectDto dto;
+            try
+            {
+                dto = JsonSerializer.Deserialize<ProjectDto>(File.ReadAllText(dlg.FileName));
+            }
+            catch (Exception ex)
+            {
+                NameText.Text = "Load nahi hua: " + ex.Message;
+                return;
+            }
+            if (dto == null) return;
+            StopPlayer();
+            _undo.Clear();
+            _clips.Clear();
+            int missing = 0;
+            foreach (var d in dto.Clips)
+            {
+                if (!File.Exists(d.Path)) { missing++; continue; }
+                _clips.Add(new EditClip
+                {
+                    Path = d.Path,
+                    Name = System.IO.Path.GetFileName(d.Path),
+                    Src = d.Src,
+                    In = d.In,
+                    Out = d.Out
+                });
+            }
+            _sel = _clips.Count > 0 ? 0 : -1;
+            _seqNow = 0;
+            RebuildTimeline();
+            NameText.Text = "Load ho gaya: " + _clips.Count + " clip" + (missing > 0 ? " (" + missing + " file nahi mili)" : "");
+            ComputeAllPeaks();
         }
 
         private void OnVolume(object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -103,34 +890,40 @@ namespace CutKaroNative
             if (_mp != null) _mp.Volume = (int)VolSlider.Value;
         }
 
-        private void SeekDown(object sender, MouseButtonEventArgs e)
+        private void OnKey(object sender, KeyEventArgs e)
         {
-            _dragging = true;
+            if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.Z)
+            {
+                OnUndo(null, null);
+                e.Handled = true;
+                return;
+            }
+            if (Keyboard.Modifiers != ModifierKeys.None) return;
+            if (e.Key == Key.Space) { OnPlayPause(null, null); e.Handled = true; }
+            else if (e.Key == Key.S) { OnSplit(null, null); e.Handled = true; }
+            else if (e.Key == Key.Delete) { OnDelete(null, null); e.Handled = true; }
         }
 
-        private void SeekUp(object sender, MouseButtonEventArgs e)
-        {
-            _mp.Position = (float)(Seek.Value / 1000.0);
-            _dragging = false;
-        }
-
-        private static string Fmt(long ms)
-        {
-            if (ms < 0) ms = 0;
-            var ts = TimeSpan.FromMilliseconds(ms);
-            return ((int)ts.TotalMinutes).ToString("00") + ":" + ts.Seconds.ToString("00");
-        }
+        // ---------------------------------------------------------------- UI refresh
 
         private void UpdateUi()
         {
-            long len = _mp.Length;
-            long t = _mp.Time;
-            if (!_dragging && len > 0) Seek.Value = (double)t / len * 1000.0;
-            TimeText.Text = Fmt(t) + " / " + Fmt(len);
-            PlayBtn.Content = _mp.IsPlaying ? "Pause" : "Play";
-            NameText.Text = _idx >= 0 && _idx < _files.Length
-                ? (_idx + 1) + "/" + _files.Length + "   " + Path.GetFileName(_files[_idx])
-                : "Koi file nahi chuni";
+            if (_cur >= 0 && _cur < _clips.Count && _drag == 0 && !_scrub)
+            {
+                var c = _clips[_cur];
+                double t = _mp.Time / 1000.0;
+                double local = (c.In > 1.0 && t < c.In - 0.5) ? t : t - c.In; // VLC absolute time deta hai; zaroorat par relative bhi sambhal leta hun
+                local = Math.Max(0, Math.Min(c.Len, local));
+                if (_mp.IsPlaying || _mp.State == VLCState.Paused)
+                    _seqNow = ClipStart(_cur) + local;
+
+                // agar VLC ne clip ke ant ka signal nahi diya to yahin se agle clip par jao
+                if (_mp.IsPlaying && !_advancing && local >= c.Len - 0.03)
+                    AdvanceOnce();
+            }
+            UpdatePlayhead(_mp.IsPlaying);
+            TimeText.Text = Fmt(_seqNow) + " / " + Fmt(Total());
+            PlayBtn.Content = _mp.IsPlaying ? "Pause (Space)" : "Play (Space)";
         }
     }
 }
