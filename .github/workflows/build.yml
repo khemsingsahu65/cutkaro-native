@@ -1,0 +1,31 @@
+name: Build CutKaro Native
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Publish (self-contained)
+        run: dotnet publish CutKaroNative.csproj -c Release -r win-x64 --self-contained true -o out
+
+      - name: Check libvlc is bundled
+        shell: pwsh
+        run: |
+          if (!(Test-Path out/libvlc)) { Write-Error "libvlc folder missing from output" }
+          Get-ChildItem out/libvlc -Recurse | Measure-Object -Property Length -Sum
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CutKaroNative
+          path: out/**
