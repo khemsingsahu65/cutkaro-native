@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -56,12 +57,17 @@ namespace CutKaroNative
     public partial class MainWindow : Window
     {
         private readonly LibVLC _libVLC;
-        private readonly VlcPlayer _mp;
+        private readonly VlcPlayer[] _pl = new VlcPlayer[2];     // do player: ek chal raha, ek agla clip taiyar rakhta hai
+        private int _ai;                                         // abhi kaun sa chal raha hai (0 ya 1)
+        private int _preIdx = -1;                                // standby me kaun sa clip taiyar hai
+        private readonly System.Windows.Forms.Panel[] _pnl = new System.Windows.Forms.Panel[2];
+        private VlcPlayer _mp { get { return _pl[_ai]; } }
+        private VlcPlayer Standby { get { return _pl[1 - _ai]; } }
         private readonly List<EditClip> _clips = new List<EditClip>();
         private readonly List<List<EditClip>> _undo = new List<List<EditClip>>();
         private readonly Dictionary<string, float[]> _peaks = new Dictionary<string, float[]>();
         private readonly HashSet<string> _peakFail = new HashSet<string>();
-        private readonly DispatcherTimer _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
+        private readonly DispatcherTimer _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(30) };
 
         private int _cur = -1;      // jo clip VLC me abhi load hai
         private int _sel = -1;      // timeline par chuna hua clip
@@ -82,19 +88,51 @@ namespace CutKaroNative
         private bool _ffmpegOk;
         private bool _peaksRunning;
 
+        // export
+        private bool _exporting;
+        private bool _expCancel;
+        private Process _expProc;
+
         public MainWindow()
         {
             InitializeComponent();
             Core.Initialize();
             _libVLC = new LibVLC("--file-caching=600");
-            _mp = new VlcPlayer(_libVLC);
-            _mp.Volume = 80;
+            _pl[0] = new VlcPlayer(_libVLC);
+            _pl[1] = new VlcPlayer(_libVLC);
+            _pl[0].Volume = 80;
+            _pl[1].Volume = 0;
 
-            Video.Loaded += (s, e) => Video.MediaPlayer = _mp;
+            // video ki asli Windows surface: ek hi host ke andar do panel (do player ke liye), jo upar hai wahi dikhta hai
+            var host = new System.Windows.Forms.Integration.WindowsFormsHost();
+            var root = new System.Windows.Forms.Panel { Dock = System.Windows.Forms.DockStyle.Fill, BackColor = System.Drawing.Color.Black };
+            for (int i = 0; i < 2; i++)
+            {
+                _pnl[i] = new System.Windows.Forms.Panel { Dock = System.Windows.Forms.DockStyle.Fill, BackColor = System.Drawing.Color.Black };
+                root.Controls.Add(_pnl[i]);
+            }
+            _pnl[0].BringToFront();
+            host.Child = root;
+            VideoCell.Children.Add(host);
+            Loaded += (s, e) =>
+            {
+                _pl[0].Hwnd = _pnl[0].Handle;
+                _pl[1].Hwnd = _pnl[1].Handle;
+            };
 
-            // EndReached VLC ke apne thread par aata hai; wahan se player ko seedha mat chhuo
-            _mp.EndReached += (s, e) =>
-                ThreadPool.QueueUserWorkItem(_ => Dispatcher.BeginInvoke(new Action(AdvanceOnce)));
+            // EndReached VLC ke apne thread par aata hai; wahan se player ko seedha mat chhuo.
+            // Sirf wahi player gina jata hai jo abhi chal raha hai.
+            foreach (var pl in _pl)
+            {
+                pl.EndReached += (s, e) =>
+                {
+                    object sender = s;
+                    ThreadPool.QueueUserWorkItem(_ => Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        if (ReferenceEquals(sender, _mp)) AdvanceOnce();
+                    })));
+                };
+            }
 
             _timer.Tick += (s, e) => UpdateUi();
             _timer.Start();
@@ -102,8 +140,11 @@ namespace CutKaroNative
             Closing += (s, e) =>
             {
                 _timer.Stop();
-                try { _mp.Stop(); } catch { }
-                _mp.Dispose();
+                foreach (var pl in _pl)
+                {
+                    try { pl.Stop(); } catch { }
+                    pl.Dispose();
+                }
                 _libVLC.Dispose();
             };
 
@@ -175,9 +216,13 @@ namespace CutKaroNative
 
         private void StopPlayer()
         {
-            try { _mp.Stop(); } catch { }
+            foreach (var pl in _pl)
+            {
+                try { pl.Stop(); } catch { }
+            }
             _cur = -1;
             _atEnd = false;
+            _preIdx = -1;
         }
 
         // ---------------------------------------------------------------- undo
@@ -204,21 +249,72 @@ namespace CutKaroNative
 
         // ---------------------------------------------------------------- playback
 
+        private int VolNow()
+        {
+            return (int)VolSlider.Value;
+        }
+
+        private void PlayInto(VlcPlayer p, EditClip c, double local, bool play)
+        {
+            using (var media = new VlcMedia(_libVLC, c.Path, FromType.FromPath))
+            {
+                media.AddOption(":start-time=" + F(c.In + local));
+                media.AddOption(":stop-time=" + F(c.Out));
+                if (!play) media.AddOption(":start-paused");
+                p.Play(media);
+            }
+        }
+
+        /// <summary>Seedha (naya) load: seek ya play shuru karne par. Agla clip phir standby me taiyar kar deta hai.</summary>
         private void LoadClip(int idx, double local, bool play)
         {
             if (idx < 0 || idx >= _clips.Count) return;
             _cur = idx;
             _advancing = false;
             _atEnd = false;
-            var c = _clips[idx];
-            using (var media = new VlcMedia(_libVLC, c.Path, FromType.FromPath))
-            {
-                media.AddOption(":start-time=" + F(c.In + local));
-                media.AddOption(":stop-time=" + F(c.Out));
-                if (!play) media.AddOption(":start-paused");
-                _mp.Play(media);
-            }
+            try { Standby.Stop(); } catch { }
+            _preIdx = -1;
+            _pnl[_ai].BringToFront();
+            PlayInto(_mp, _clips[idx], local, play);
+            _mp.Volume = VolNow();
             _seqNow = ClipStart(idx) + local;
+            Preload(idx + 1);
+        }
+
+        /// <summary>Agla clip doosre player me pehle se khol kar (pause me) rakhta hai, taaki cut par jhatka na lage.</summary>
+        private void Preload(int i)
+        {
+            _preIdx = -1;
+            if (i < 0 || i >= _clips.Count) return;
+            var sb = Standby;
+            PlayInto(sb, _clips[i], 0, false);
+            sb.Volume = 0;
+            _preIdx = i;
+        }
+
+        private void SwapToStandby(int next)
+        {
+            var nextP = Standby;
+            var prevP = _mp;
+            nextP.Volume = VolNow();
+            nextP.Play();                          // pause se seedha chalu: koi nayi file nahi kholni
+            _pnl[1 - _ai].BringToFront();          // naye clip ki surface upar
+            prevP.Volume = 0;
+            _ai = 1 - _ai;
+            _cur = next;
+            _preIdx = -1;
+            _advancing = false;
+            _atEnd = false;
+            _seqNow = ClipStart(next);
+            // purane player ko peeche band karo (UI ko na roke), phir uske baad wale clip ko taiyar karo
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try { prevP.Stop(); } catch { }
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_cur == next) Preload(next + 1);
+                }));
+            });
         }
 
         private void AdvanceOnce()
@@ -227,8 +323,10 @@ namespace CutKaroNative
             _advancing = true;
             if (_cur >= 0 && _cur + 1 < _clips.Count)
             {
-                _sel = _cur + 1;
-                LoadClip(_cur + 1, 0, true);
+                int next = _cur + 1;
+                _sel = next;
+                if (_preIdx == next && Standby.State == VLCState.Paused) SwapToStandby(next);
+                else LoadClip(next, 0, true);
                 RebuildTimeline();
             }
             else
@@ -834,6 +932,231 @@ namespace CutKaroNative
             }
         }
 
+        // ---------------------------------------------------------------- export (ffmpeg)
+
+        private bool HasAudioStream(string path)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo(_ffmpegPath, "-hide_banner -i \"" + path + "\"")
+                {
+                    UseShellExecute = false,
+                    RedirectStandardError = true,
+                    RedirectStandardOutput = true,
+                    CreateNoWindow = true
+                };
+                using (var p = Process.Start(psi))
+                {
+                    var drain = p.StandardOutput.ReadToEndAsync();
+                    string err = p.StandardError.ReadToEnd();
+                    p.WaitForExit(5000);
+                    return err.Contains("Audio:");
+                }
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// Har clip: In..Out kaato, W x H me baithao (crop / fit / fit+blur), 30 fps, aawaz 48 kHz stereo.
+        /// Bina aawaz wale clip ke liye chuppi lagti hai taaki aawaz aur video ka mel na bigde. Phir sab concat.
+        /// </summary>
+        private static string BuildFilterScript(List<EditClip> clips, Dictionary<string, bool> hasAudio, int W, int H, int fit)
+        {
+            var sb = new StringBuilder();
+            string size = W + ":" + H;
+            for (int i = 0; i < clips.Count; i++)
+            {
+                string vin = "[" + i + ":v]";
+                if (fit == 0)
+                {
+                    sb.Append(vin + "setpts=PTS-STARTPTS,scale=" + size + ":force_original_aspect_ratio=increase,crop=" + size
+                        + ",setsar=1,fps=30,format=yuv420p[v" + i + "];\n");
+                }
+                else if (fit == 1)
+                {
+                    sb.Append(vin + "setpts=PTS-STARTPTS,scale=" + size + ":force_original_aspect_ratio=decrease,pad=" + size
+                        + ":(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=30,format=yuv420p[v" + i + "];\n");
+                }
+                else
+                {
+                    sb.Append(vin + "setpts=PTS-STARTPTS,split=2[bg" + i + "][fg" + i + "];\n");
+                    sb.Append("[bg" + i + "]scale=" + size + ":force_original_aspect_ratio=increase,crop=" + size
+                        + ",boxblur=30:3,setsar=1[b" + i + "];\n");
+                    sb.Append("[fg" + i + "]scale=" + size + ":force_original_aspect_ratio=decrease,setsar=1[f" + i + "];\n");
+                    sb.Append("[b" + i + "][f" + i + "]overlay=(W-w)/2:(H-h)/2,fps=30,format=yuv420p[v" + i + "];\n");
+                }
+                double len = clips[i].Len;
+                bool ha;
+                if (!hasAudio.TryGetValue(clips[i].Path, out ha)) ha = true;
+                if (ha)
+                {
+                    sb.Append("[" + i + ":a]asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=duration="
+                        + F(len) + "[a" + i + "];\n");
+                }
+                else
+                {
+                    sb.Append("anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration=" + F(len) + "[a" + i + "];\n");
+                }
+            }
+            for (int i = 0; i < clips.Count; i++) sb.Append("[v" + i + "][a" + i + "]");
+            sb.Append("concat=n=" + clips.Count + ":v=1:a=1[v][a]");
+            return sb.ToString();
+        }
+
+        private async void OnExport(object sender, RoutedEventArgs e)
+        {
+            if (_exporting) return;
+            if (_clips.Count == 0) { NameText.Text = "Pehle clips jodo"; return; }
+            if (!_ffmpegOk) { NameText.Text = "Export ke liye ffmpeg chahiye (nahi mila)"; return; }
+
+            int fmt = FmtBox.SelectedIndex < 0 ? 0 : FmtBox.SelectedIndex;
+            int fit = FitBox.SelectedIndex < 0 ? 2 : FitBox.SelectedIndex;
+            int W = fmt == 1 ? 1080 : 1920;
+            int H = fmt == 0 ? 1080 : (fmt == 1 ? 1920 : 1080);
+            if (fmt == 2) W = 1080;
+
+            var dlg = new SaveFileDialog
+            {
+                Filter = "MP4 video|*.mp4",
+                DefaultExt = ".mp4",
+                FileName = "CutKaro_" + (fmt == 0 ? "16x9" : (fmt == 1 ? "9x16" : "1x1")) + ".mp4"
+            };
+            if (dlg.ShowDialog() != true) return;
+            string outPath = dlg.FileName;
+
+            try { _mp.Pause(); } catch { }
+
+            var clips = _clips.Select(c => new EditClip { Path = c.Path, Name = c.Name, Src = c.Src, In = c.In, Out = c.Out }).ToList();
+            double total = clips.Sum(c => c.Len);
+
+            _exporting = true;
+            _expCancel = false;
+            CancelBtn.IsEnabled = true;
+            ExpBar.Value = 0;
+            ExpText.Text = "Taiyari...";
+            string scriptPath = null;
+            try
+            {
+                var hasAudio = new Dictionary<string, bool>();
+                foreach (var p in clips.Select(c => c.Path).Distinct().ToList())
+                {
+                    string pp = p;
+                    hasAudio[pp] = await Task.Run(() => HasAudioStream(pp));
+                }
+
+                string script = BuildFilterScript(clips, hasAudio, W, H, fit);
+                scriptPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "cutkaro_filter_" + Guid.NewGuid().ToString("N") + ".txt");
+                File.WriteAllText(scriptPath, script, new UTF8Encoding(false));
+
+                var sb = new StringBuilder();
+                sb.Append("-y -hide_banner -loglevel error -nostdin -progress pipe:1 -nostats ");
+                foreach (var c in clips)
+                    sb.Append("-ss ").Append(F(c.In)).Append(" -t ").Append(F(c.Len)).Append(" -i \"").Append(c.Path).Append("\" ");
+                sb.Append("-filter_complex_script \"").Append(scriptPath).Append("\" -map [v] -map [a] ");
+                sb.Append("-c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p -c:a aac -b:a 192k -movflags +faststart \"");
+                sb.Append(outPath).Append("\"");
+                string args = sb.ToString();
+
+                if (args.Length > 30000)
+                {
+                    NameText.Text = "Bahut zyada clip hain (" + clips.Count + "): do hisson me export karo.";
+                    return;
+                }
+
+                bool ok = false;
+                string errText = "";
+                var sw = Stopwatch.StartNew();
+                await Task.Run(() =>
+                {
+                    var psi = new ProcessStartInfo(_ffmpegPath, args)
+                    {
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        CreateNoWindow = true
+                    };
+                    var errSb = new StringBuilder();
+                    using (var p = Process.Start(psi))
+                    {
+                        _expProc = p;
+                        p.ErrorDataReceived += (s2, e2) =>
+                        {
+                            if (e2.Data != null && errSb.Length < 4000) errSb.AppendLine(e2.Data);
+                        };
+                        p.BeginErrorReadLine();
+                        string line;
+                        while ((line = p.StandardOutput.ReadLine()) != null)
+                        {
+                            long us = -1;
+                            if (line.StartsWith("out_time_us=")) long.TryParse(line.Substring(12), out us);
+                            else if (line.StartsWith("out_time_ms=")) long.TryParse(line.Substring(12), out us);
+                            if (us >= 0 && total > 0)
+                            {
+                                double done = us / 1000000.0;
+                                double frac = Math.Max(0, Math.Min(1, done / total));
+                                double el = sw.Elapsed.TotalSeconds;
+                                string eta = frac > 0.02 ? ("  ~" + Fmt(el / frac - el) + " baaki") : "";
+                                Dispatcher.BeginInvoke(new Action(() =>
+                                {
+                                    ExpBar.Value = frac * 100.0;
+                                    ExpText.Text = ((int)(frac * 100)) + "%" + eta;
+                                }));
+                            }
+                        }
+                        p.WaitForExit();
+                        ok = p.ExitCode == 0 && !_expCancel;
+                        errText = errSb.ToString();
+                    }
+                });
+
+                if (_expCancel)
+                {
+                    try { if (File.Exists(outPath)) File.Delete(outPath); } catch { }
+                    ExpText.Text = "Cancel ho gaya";
+                    NameText.Text = "Export cancel kiya";
+                }
+                else if (ok)
+                {
+                    ExpBar.Value = 100;
+                    ExpText.Text = "Ho gaya!  (" + Fmt(sw.Elapsed.TotalSeconds) + " lage)";
+                    NameText.Text = "Export ho gaya: " + outPath;
+                    try { Process.Start("explorer.exe", "/select,\"" + outPath + "\""); } catch { }
+                }
+                else
+                {
+                    ExpText.Text = "Export fail";
+                    string shortErr = errText.Length > 500 ? errText.Substring(errText.Length - 500) : errText;
+                    NameText.Text = "Export fail: " + shortErr.Replace("\r", " ").Replace("\n", " ");
+                }
+            }
+            catch (Exception ex)
+            {
+                ExpText.Text = "Export fail";
+                NameText.Text = "Export fail: " + ex.Message;
+            }
+            finally
+            {
+                _exporting = false;
+                _expProc = null;
+                CancelBtn.IsEnabled = false;
+                if (scriptPath != null) { try { File.Delete(scriptPath); } catch { } }
+            }
+        }
+
+        private void OnExportToggle(object sender, RoutedEventArgs e)
+        {
+            ExportPanel.Visibility = ExportPanel.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        private void OnCancelExport(object sender, RoutedEventArgs e)
+        {
+            _expCancel = true;
+            try { if (_expProc != null && !_expProc.HasExited) _expProc.Kill(); } catch { }
+        }
+
         // ---------------------------------------------------------------- save / load / keys
 
         private void OnSave(object sender, RoutedEventArgs e)
@@ -887,7 +1210,8 @@ namespace CutKaroNative
 
         private void OnVolume(object sender, RoutedPropertyChangedEventArgs<double> e)
         {
-            if (_mp != null) _mp.Volume = (int)VolSlider.Value;
+            if (_pl[0] == null || _pl[1] == null) return;
+            _mp.Volume = (int)VolSlider.Value;   // standby chuppi me hi rehta hai
         }
 
         private void OnKey(object sender, KeyEventArgs e)
@@ -918,12 +1242,14 @@ namespace CutKaroNative
                     _seqNow = ClipStart(_cur) + local;
 
                 // agar VLC ne clip ke ant ka signal nahi diya to yahin se agle clip par jao
-                if (_mp.IsPlaying && !_advancing && local >= c.Len - 0.03)
+                // agla clip taiyar ho to thoda pehle (0.06 s) badal do taaki beech me khaali jagah na bane
+                double lead = (_cur + 1 < _clips.Count && _preIdx == _cur + 1) ? 0.06 : 0.03;
+                if (_mp.IsPlaying && !_advancing && local >= c.Len - lead)
                     AdvanceOnce();
             }
             UpdatePlayhead(_mp.IsPlaying);
             TimeText.Text = Fmt(_seqNow) + " / " + Fmt(Total());
-            PlayBtn.Content = _mp.IsPlaying ? "Pause (Space)" : "Play (Space)";
+            PlayBtn.Content = _mp.IsPlaying ? "\u23F8" : "\u25B6";
         }
     }
 }
