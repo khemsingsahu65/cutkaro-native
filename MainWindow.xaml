@@ -75,8 +75,82 @@
             </StackPanel>
         </Grid>
 
-        <!-- video (asli Windows surface, code se banti hai) -->
-        <Grid x:Name="VideoCell" Grid.Row="1" Background="Black"/>
+        <Grid Grid.Row="1">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="310"/>
+            </Grid.ColumnDefinitions>
+            <!-- video (asli Windows surface, code se banti hai) -->
+            <Grid x:Name="VideoCell" Grid.Column="0" Background="Black"/>
+
+            <!-- clip ki settings + titles -->
+            <Border Grid.Column="1" Background="#161C24" BorderBrush="#0F1318" BorderThickness="2,0,0,0">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="12,10">
+                        <TextBlock x:Name="PanelTitle" Text="Clip chuno" Foreground="White" FontWeight="SemiBold" FontSize="14"
+                                   TextTrimming="CharacterEllipsis"/>
+                        <TextBlock Text="Effects sirf Export / Effects-Preview me dikhte hain" Style="{StaticResource Lbl}"
+                                   FontSize="11" Foreground="#8899AA" Margin="0,2,0,8" TextWrapping="Wrap"/>
+
+                        <StackPanel x:Name="PanelBody">
+                            <TextBlock Text="Speed" Style="{StaticResource Lbl}"/>
+                            <DockPanel Margin="0,0,0,6">
+                                <TextBlock x:Name="SpeedTx" DockPanel.Dock="Right" Style="{StaticResource Lbl}" Width="52" TextAlignment="Right"/>
+                                <Slider x:Name="SpeedSl" Minimum="0.25" Maximum="4" Value="1" ValueChanged="OnPanelSlider"/>
+                            </DockPanel>
+
+                            <TextBlock Text="Aawaz (volume)" Style="{StaticResource Lbl}"/>
+                            <DockPanel Margin="0,0,0,6">
+                                <CheckBox x:Name="MuteCk" DockPanel.Dock="Right" Content="Mute" Foreground="#C9D3DD"
+                                          VerticalAlignment="Center" Margin="8,0,0,0" Click="OnPanelCheck"/>
+                                <Slider x:Name="ClipVolSl" Minimum="0" Maximum="2" Value="1" ValueChanged="OnPanelSlider"/>
+                            </DockPanel>
+
+                            <TextBlock Text="Look (rang)" Style="{StaticResource Lbl}"/>
+                            <ComboBox x:Name="LookBox" SelectedIndex="0" Margin="0,0,0,4" SelectionChanged="OnPanelCombo"/>
+                            <DockPanel Margin="0,0,0,2">
+                                <TextBlock x:Name="LookKTx" DockPanel.Dock="Right" Style="{StaticResource Lbl}" Width="52" TextAlignment="Right"/>
+                                <Slider x:Name="LookKSl" Minimum="0.1" Maximum="1" Value="1" ValueChanged="OnPanelSlider"/>
+                            </DockPanel>
+                            <Button Style="{StaticResource Tool}" Content="Yahi Look sab clips par" Click="OnLookAll" Margin="0,2,0,8"/>
+
+                            <TextBlock Text="Zoom (clip ke andar)" Style="{StaticResource Lbl}"/>
+                            <DockPanel Margin="0,0,0,6">
+                                <TextBlock x:Name="ClipZoomTx" DockPanel.Dock="Right" Style="{StaticResource Lbl}" Width="52" TextAlignment="Right"/>
+                                <Slider x:Name="ClipZoomSl" Minimum="1" Maximum="2.5" Value="1" ValueChanged="OnPanelSlider"/>
+                            </DockPanel>
+
+                            <TextBlock Text="Ghumao / Palto / Mask" Style="{StaticResource Lbl}"/>
+                            <ComboBox x:Name="RotBox" SelectedIndex="0" Margin="0,0,0,4" SelectionChanged="OnPanelCombo"/>
+                            <WrapPanel Margin="0,0,0,8">
+                                <CheckBox x:Name="FlipCk" Content="Palto (mirror)" Foreground="#C9D3DD" Margin="0,0,14,0" Click="OnPanelCheck"/>
+                                <CheckBox x:Name="MaskCk" Content="Gol mask (circle)" Foreground="#C9D3DD" Click="OnPanelCheck"/>
+                            </WrapPanel>
+
+                            <TextBlock Text="Transition (pichle clip se is clip tak)" Style="{StaticResource Lbl}"/>
+                            <ComboBox x:Name="TransBox" SelectedIndex="0" Margin="0,0,0,4" SelectionChanged="OnPanelCombo"/>
+                            <Button Style="{StaticResource Tool}" Content="Yahi transition sab cuts par" Click="OnTransAll" Margin="0,2,0,8"/>
+                        </StackPanel>
+
+                        <Border Height="1" Background="#2A333E" Margin="0,4,0,10"/>
+
+                        <TextBlock Text="Title / Naam likho" Foreground="White" FontWeight="SemiBold"/>
+                        <TextBox x:Name="TitleText" AcceptsReturn="True" Height="54" TextWrapping="Wrap" Margin="0,6,0,6"
+                                 FontSize="14" Background="#0F1318" Foreground="White" CaretBrush="White" BorderBrush="#2A333E"/>
+                        <ComboBox x:Name="TitleStyleBox" SelectedIndex="0" Margin="0,0,0,6"/>
+                        <DockPanel Margin="0,0,0,6">
+                            <TextBlock Text="Kitni der (sec)" Style="{StaticResource Lbl}" Margin="0,0,8,0"/>
+                            <TextBox x:Name="TitleDur" Text="3" Width="48" Background="#0F1318" Foreground="White"
+                                     CaretBrush="White" BorderBrush="#2A333E" HorizontalAlignment="Left"/>
+                        </DockPanel>
+                        <Button Style="{StaticResource Accent}" Content="+ Title jodo (lal lakeer par)" Click="OnAddTitle"/>
+                        <ListBox x:Name="TitleList" Height="84" Margin="3,4,3,0" Background="#0F1318" Foreground="White"
+                                 BorderBrush="#2A333E" SelectionChanged="OnTitleSel"/>
+                        <Button Style="{StaticResource Tool}" Content="Chuna title hatao" Click="OnDelTitle"/>
+                    </StackPanel>
+                </ScrollViewer>
+            </Border>
+        </Grid>
 
         <!-- play patti -->
         <Grid Grid.Row="2" Background="#161C24">
@@ -107,10 +181,10 @@
         </Grid>
 
         <!-- timeline -->
-        <Border Grid.Row="3" Background="#12171E" Height="128">
+        <Border Grid.Row="3" Background="#12171E" Height="150">
             <ScrollViewer x:Name="TlScroll" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled"
                           PreviewMouseWheel="OnTlWheel">
-                <Canvas x:Name="Tl" Height="100" Background="#12171E"
+                <Canvas x:Name="Tl" Height="122" Background="#12171E"
                         MouseLeftButtonDown="TlDown" MouseMove="TlMove" MouseLeftButtonUp="TlUp" MouseLeave="TlLeave"/>
             </ScrollViewer>
         </Border>
@@ -162,6 +236,9 @@
                 </ComboBox>
                 <Button Style="{StaticResource Accent}" Content="Export shuru (MP4)" Click="OnExport"/>
                 <Button x:Name="CancelBtn" Style="{StaticResource Tool}" Content="Cancel" Click="OnCancelExport" IsEnabled="False"/>
+                <Button Style="{StaticResource Tool}" Content="Effects Preview (chhota)" Click="OnPreviewFx"
+                        ToolTip="Chhota (360p) video bana kar aapke player me kholta hai, taaki transition/rang/title dikh jaye"/>
+                <CheckBox x:Name="PrevSelCk" Content="sirf chuna clip" Foreground="#C9D3DD" VerticalAlignment="Center" Margin="2,0,10,0"/>
                 <ProgressBar x:Name="ExpBar" Width="220" Height="16" Minimum="0" Maximum="100" VerticalAlignment="Center" Margin="12,0,8,0"/>
                 <TextBlock x:Name="ExpText" Foreground="#9FE0A8" VerticalAlignment="Center"/>
             </WrapPanel>
