@@ -28,10 +28,37 @@ namespace CutKaroNative
             using (var fs = File.Create(path)) enc.Save(fs);
         }
 
+        /// <summary>News ticker: lambi laal patti jisme likha hua chalta hai (patti ka size text ke hisaab se).</summary>
+        public static void RenderTicker(TitleItem t, int W, int H, string path)
+        {
+            int s = Tables.TickerStyle;
+            double scale = Math.Min(W, H) / 1080.0;
+            double size = Tables.TitleSize[s] * scale;
+            var typeface = new Typeface(new FontFamily("Nirmala UI, Segoe UI, Segoe UI Emoji"), FontStyles.Normal,
+                FontWeights.Bold, FontStretches.Normal);
+            string txt = (t.Text ?? "").Replace("\r\n", "   \u25CF   ").Replace("\n", "   \u25CF   ").Replace("\r", " ");
+            var fill = new SolidColorBrush(C(Tables.TitleFg[s]));
+            var ft = new FormattedText(txt, CultureInfo.CurrentUICulture, FlowDirection.LeftToRight, typeface, size, fill, 1.0);
+            double pad = W * 0.06;
+            int bw = (int)Math.Ceiling(ft.Width + pad * 2 + W * 0.1);
+            int bh = (int)Math.Ceiling(size * 1.7);
+            bw = Math.Max(16, Math.Min(16000, bw));
+            if (bw % 2 != 0) bw++;
+            if (bh % 2 != 0) bh++;
+            var dv = new DrawingVisual();
+            using (var dc = dv.RenderOpen())
+            {
+                dc.DrawRectangle(new SolidColorBrush(C(Tables.TitleBg[s])), null, new Rect(0, 0, bw, bh));
+                dc.DrawText(ft, new Point(pad, (bh - ft.Height) / 2.0));
+            }
+            SavePng(dv, bw, bh, path);
+        }
+
         public static void RenderTitle(TitleItem t, int W, int H, string path)
         {
             int s = t.Style;
             if (s < 0 || s >= Tables.TitleStyleNames.Length) s = 0;
+            if (s == Tables.TickerStyle) { RenderTicker(t, W, H, path); return; }
             double scale = Math.Min(W, H) / 1080.0;
             double size = Tables.TitleSize[s] * scale;
             var typeface = new Typeface(new FontFamily("Nirmala UI, Segoe UI, Segoe UI Emoji"), FontStyles.Normal,

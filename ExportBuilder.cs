@@ -67,7 +67,7 @@ namespace CutKaroNative
         }
 
         public static ExportPlan Build(List<EditClip> clips, List<TitleItem> titles, Dictionary<string, bool> hasAudio,
-            int W, int H, int fit, bool preview, string outPath, string tempDir)
+            int W, int H, int fit, bool preview, string outPath, string tempDir, MasterSound master)
         {
             var plan = new ExportPlan();
             int n = clips.Count;
@@ -154,6 +154,8 @@ namespace CutKaroNative
 
                 string cur = "[f" + i + "]";
                 string lk = LookFilter(c.Look, c.LookK);
+                if (!string.IsNullOrEmpty(c.Lut) && File.Exists(c.Lut) && c.Lut.IndexOf('\'') < 0)
+                    lk = "lut3d=file='" + c.Lut.Replace('\\', '/') + "'" + (lk != "" ? "," + lk : "");
                 if (lk != "")
                 {
                     st.Add(cur + lk + "[l" + i + "]");
@@ -172,7 +174,10 @@ namespace CutKaroNative
                     cur = "[m" + i + "]";
                 }
 
-                st.Add(cur + "trim=duration=" + F(outLen[i]) + ",setpts=PTS-STARTPTS,fps=30,format=yuv420p,settb=1/30[v" + i + "]");
+                string vf = "";
+                if (c.FadeIn > 0.05) vf += "fade=t=in:st=0:d=" + F(c.FadeIn) + ",";
+                if (c.FadeOut > 0.05) vf += "fade=t=out:st=" + F(Math.Max(0, outLen[i] - c.FadeOut)) + ":d=" + F(c.FadeOut) + ",";
+                st.Add(cur + vf + "trim=duration=" + F(outLen[i]) + ",setpts=PTS-STARTPTS,fps=30,format=yuv420p,settb=1/30[v" + i + "]");
 
                 // aawaz
                 bool ha;
@@ -180,8 +185,11 @@ namespace CutKaroNative
                 double vol = c.Mute ? 0.0 : c.Vol;
                 if (ha)
                 {
+                    string af = "";
+                    if (c.FadeIn > 0.05) af += ",afade=t=in:st=0:d=" + F(c.FadeIn);
+                    if (c.FadeOut > 0.05) af += ",afade=t=out:st=" + F(Math.Max(0, outLen[i] - c.FadeOut)) + ":d=" + F(c.FadeOut);
                     st.Add("[" + i + ":a]asetpts=PTS-STARTPTS" + AudioTempo(Math.Max(0.1, c.Speed))
-                        + ",aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=" + F(vol)
+                        + ",aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=" + F(vol) + af
                         + ",apad,atrim=duration=" + F(outLen[i]) + "[a" + i + "]");
                 }
                 else
@@ -256,10 +264,48 @@ namespace CutKaroNative
                 plan.Temps.Add(png);
                 int ti = next++;
                 inputs.Append("-loop 1 -framerate 30 -t " + F(plan.TotalSec + 1) + " -i \"" + png + "\" ");
-                st.Add("[" + ti + ":v]format=rgba,setpts=PTS-STARTPTS[t" + k + "]");
-                st.Add(curV + "[t" + k + "]overlay=x=0:y=0:enable='between(t," + F(s) + "," + F(e) + ")'[tv" + k + "]");
+                if (t.Style == Tables.TickerStyle)
+                {
+                    // chalti patti: neeche, daayen se baayen, baar-baar
+                    st.Add("[" + ti + ":v]format=rgba,setpts=PTS-STARTPTS[t" + k + "]");
+                    st.Add(curV + "[t" + k + "]overlay=x='W-mod((t-" + F(s) + ")*" + F(W * 0.18) + ",W+w)':y=H-h-" + F(H * 0.06)
+                        + ":enable='between(t," + F(s) + "," + F(e) + ")'[tv" + k + "]");
+                }
+                else
+                {
+                    // title dheere aata aur dheere jata hai (0.3 sec)
+                    string fd = "";
+                    if (e - s > 0.9)
+                        fd = ",fade=t=in:st=" + F(s) + ":d=0.3:alpha=1,fade=t=out:st=" + F(e - 0.3) + ":d=0.3:alpha=1";
+                    st.Add("[" + ti + ":v]format=rgba" + fd + ",setpts=PTS-STARTPTS[t" + k + "]");
+                    st.Add(curV + "[t" + k + "]overlay=x=0:y=0:enable='between(t," + F(s) + "," + F(e) + ")'[tv" + k + "]");
+                }
                 curV = "[tv" + k + "]";
                 k++;
+            }
+            string finalA = accA;
+            if (master != null && !master.IsOff)
+            {
+                var mf = new List<string>();
+                if (master.Clarity > 0.05)
+                {
+                    mf.Add("highpass=f=80");
+                    mf.Add("equalizer=f=3000:t=q:w=1:g=" + F(master.Clarity));
+                }
+                if (master.Bass > 0.05) mf.Add("bass=g=" + F(master.Bass) + ":f=110");
+                if (master.Treble > 0.05) mf.Add("treble=g=" + F(master.Treble) + ":f=6000");
+                if (master.Echo > 0.02) mf.Add("aecho=0.8:0.9:70|140:" + F(0.4 * master.Echo) + "|" + F(0.25 * master.Echo));
+                if (master.Loud)
+                {
+                    mf.Add("acompressor=threshold=0.125:ratio=3:attack=10:release=250:makeup=2");
+                    mf.Add("loudnorm=I=-14:TP=-1.5:LRA=11");
+                    mf.Add("aresample=48000");
+                }
+                if (mf.Count > 0)
+                {
+                    st.Add(accA + string.Join(",", mf) + "[afinal]");
+                    finalA = "[afinal]";
+                }
             }
             st.Add(curV + "format=yuv420p[vfinal]");
 
@@ -271,7 +317,7 @@ namespace CutKaroNative
             var sb = new StringBuilder();
             sb.Append("-y -hide_banner -loglevel error -nostdin -progress pipe:1 -nostats ");
             sb.Append(inputs.ToString());
-            sb.Append("-filter_complex_script \"" + plan.ScriptPath + "\" -map [vfinal] -map " + accA + " ");
+            sb.Append("-filter_complex_script \"" + plan.ScriptPath + "\" -map [vfinal] -map " + finalA + " ");
             if (preview)
                 sb.Append("-c:v libx264 -preset ultrafast -crf 30 -pix_fmt yuv420p -c:a aac -b:a 96k -movflags +faststart \"");
             else

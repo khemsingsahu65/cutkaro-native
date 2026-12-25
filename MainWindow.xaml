@@ -120,6 +120,25 @@
                                 <Slider x:Name="ClipZoomSl" Minimum="1" Maximum="2.5" Value="1" ValueChanged="OnPanelSlider"/>
                             </DockPanel>
 
+                            <TextBlock Text="Fade (dheere aana / jana)" Style="{StaticResource Lbl}"/>
+                            <DockPanel Margin="0,0,0,2">
+                                <TextBlock x:Name="FadeInTx" DockPanel.Dock="Right" Style="{StaticResource Lbl}" Width="52" TextAlignment="Right"/>
+                                <Slider x:Name="FadeInSl" Minimum="0" Maximum="2" Value="0" ValueChanged="OnPanelSlider" ToolTip="Shuru me dheere aana"/>
+                            </DockPanel>
+                            <DockPanel Margin="0,0,0,6">
+                                <TextBlock x:Name="FadeOutTx" DockPanel.Dock="Right" Style="{StaticResource Lbl}" Width="52" TextAlignment="Right"/>
+                                <Slider x:Name="FadeOutSl" Minimum="0" Maximum="2" Value="0" ValueChanged="OnPanelSlider" ToolTip="Ant me dheere jana"/>
+                            </DockPanel>
+
+                            <TextBlock Text="LUT (film jaisa rang, .cube)" Style="{StaticResource Lbl}"/>
+                            <TextBlock x:Name="LutTx" Style="{StaticResource Lbl}" Foreground="#8899AA" FontSize="11"
+                                       TextTrimming="CharacterEllipsis" Margin="0,0,0,2"/>
+                            <WrapPanel Margin="0,0,0,8">
+                                <Button Style="{StaticResource Tool}" Content="LUT chuno" Click="OnLutPick" MinWidth="40" Padding="10,5"/>
+                                <Button Style="{StaticResource Tool}" Content="Hatao" Click="OnLutClear" MinWidth="40" Padding="10,5"/>
+                                <Button Style="{StaticResource Tool}" Content="Sab clips par" Click="OnLutAll" MinWidth="40" Padding="10,5"/>
+                            </WrapPanel>
+
                             <TextBlock Text="Ghumao / Palto / Mask" Style="{StaticResource Lbl}"/>
                             <ComboBox x:Name="RotBox" SelectedIndex="0" Margin="0,0,0,4" SelectionChanged="OnPanelCombo"/>
                             <WrapPanel Margin="0,0,0,8">
@@ -132,6 +151,31 @@
                             <Button Style="{StaticResource Tool}" Content="Yahi transition sab cuts par" Click="OnTransAll" Margin="0,2,0,8"/>
                         </StackPanel>
 
+                        <Border Height="1" Background="#2A333E" Margin="0,4,0,10"/>
+                        <TextBlock Text="Master Sound (poore video ki aawaz)" Foreground="White" FontWeight="SemiBold"/>
+                        <TextBlock Text="Sunai sirf Export / Effects-Preview me dega" Style="{StaticResource Lbl}" FontSize="11" Foreground="#8899AA" Margin="0,2,0,6"/>
+                        <ComboBox x:Name="MasterPresetBox" SelectedIndex="0" Margin="0,0,0,6" SelectionChanged="OnMasterPreset"/>
+                        <TextBlock Text="Bass (0-12 dB)" Style="{StaticResource Lbl}"/>
+                        <DockPanel Margin="0,0,0,4">
+                            <TextBlock x:Name="MBassTx" DockPanel.Dock="Right" Style="{StaticResource Lbl}" Width="52" TextAlignment="Right"/>
+                            <Slider x:Name="MBassSl" Minimum="0" Maximum="12" Value="0" ValueChanged="OnMasterSlider"/>
+                        </DockPanel>
+                        <TextBlock Text="Treble (0-10 dB)" Style="{StaticResource Lbl}"/>
+                        <DockPanel Margin="0,0,0,4">
+                            <TextBlock x:Name="MTrebleTx" DockPanel.Dock="Right" Style="{StaticResource Lbl}" Width="52" TextAlignment="Right"/>
+                            <Slider x:Name="MTrebleSl" Minimum="0" Maximum="10" Value="0" ValueChanged="OnMasterSlider"/>
+                        </DockPanel>
+                        <TextBlock Text="Aawaz saaf (0-8 dB)" Style="{StaticResource Lbl}"/>
+                        <DockPanel Margin="0,0,0,4">
+                            <TextBlock x:Name="MClarityTx" DockPanel.Dock="Right" Style="{StaticResource Lbl}" Width="52" TextAlignment="Right"/>
+                            <Slider x:Name="MClaritySl" Minimum="0" Maximum="8" Value="0" ValueChanged="OnMasterSlider"/>
+                        </DockPanel>
+                        <TextBlock Text="Goonj / Echo (0-1)" Style="{StaticResource Lbl}"/>
+                        <DockPanel Margin="0,0,0,4">
+                            <TextBlock x:Name="MEchoTx" DockPanel.Dock="Right" Style="{StaticResource Lbl}" Width="52" TextAlignment="Right"/>
+                            <Slider x:Name="MEchoSl" Minimum="0" Maximum="1" Value="0" ValueChanged="OnMasterSlider"/>
+                        </DockPanel>
+                        <CheckBox x:Name="MLoudCk" Content="Aawaz barabar aur tez (Loud and even)" Foreground="#C9D3DD" Margin="0,2,0,10" Click="OnMasterCheck"/>
                         <Border Height="1" Background="#2A333E" Margin="0,4,0,10"/>
 
                         <TextBlock Text="Title / Naam likho" Foreground="White" FontWeight="SemiBold"/>
@@ -206,6 +250,15 @@
                 </Button>
                 <Button Style="{StaticResource Tool}" Click="OnMoveRight">
                     <StackPanel><TextBlock Text="&#x27A1;" FontSize="20" HorizontalAlignment="Center"/><TextBlock Text="Aage" HorizontalAlignment="Center"/></StackPanel>
+                </Button>
+                <Button Style="{StaticResource Tool}" Click="OnCopyClip" ToolTip="Chune clip ki copy">
+                    <StackPanel><TextBlock Text="&#x29C9;" FontSize="20" HorizontalAlignment="Center"/><TextBlock Text="Copy" HorizontalAlignment="Center"/></StackPanel>
+                </Button>
+                <Button Style="{StaticResource Tool}" Click="OnDelLeft" ToolTip="Lal lakeer se baayen ka hissa hatao (Q)">
+                    <StackPanel><TextBlock Text="&#x25C0;&#x2702;" FontSize="18" HorizontalAlignment="Center"/><TextBlock Text="Baayen hatao" HorizontalAlignment="Center"/></StackPanel>
+                </Button>
+                <Button Style="{StaticResource Tool}" Click="OnDelRight" ToolTip="Lal lakeer se daayen ka hissa hatao (W)">
+                    <StackPanel><TextBlock Text="&#x2702;&#x25B6;" FontSize="18" HorizontalAlignment="Center"/><TextBlock Text="Daayen hatao" HorizontalAlignment="Center"/></StackPanel>
                 </Button>
                 <Button Style="{StaticResource Tool}" Click="OnAutoTrimSel" ToolTip="Chune hue clip ki shuru/ant ki chuppi kaato">
                     <StackPanel><TextBlock Text="&#x1F507;" FontSize="20" HorizontalAlignment="Center"/><TextBlock Text="Chuppi kaato" HorizontalAlignment="Center"/></StackPanel>

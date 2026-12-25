@@ -21,6 +21,9 @@ namespace CutKaroNative
         public bool Flip;
         public int Mask;            // 0 = nahi, 1 = gol (circle)
         public int Trans;           // pichle clip se is clip tak ka transition (Tables.TransNames)
+        public double FadeIn;       // clip ke shuru me dheere aana (seconds)
+        public double FadeOut;      // clip ke ant me dheere jana (seconds)
+        public string Lut;          // .cube LUT file (cinematic rang), khali = nahi
 
         public double Len { get { return Out - In; } }
 
@@ -60,6 +63,9 @@ namespace CutKaroNative
         public bool Flip { get; set; }
         public int Mask { get; set; }
         public int Trans { get; set; }
+        public double FadeIn { get; set; }
+        public double FadeOut { get; set; }
+        public string Lut { get; set; }
     }
 
     public class TitleDto
@@ -70,10 +76,22 @@ namespace CutKaroNative
         public int Style { get; set; }
     }
 
+    /// <summary>Poore video ki aawaz (mobile ka "Master Sound").</summary>
+    public class MasterSound
+    {
+        public double Bass { get; set; }      // 0 .. 12 dB
+        public double Treble { get; set; }    // 0 .. 10 dB
+        public double Clarity { get; set; }   // 0 .. 8 dB (aawaz saaf)
+        public double Echo { get; set; }      // 0 .. 1
+        public bool Loud { get; set; }        // aawaz barabar aur tez
+        public bool IsOff { get { return Bass < 0.05 && Treble < 0.05 && Clarity < 0.05 && Echo < 0.02 && !Loud; } }
+    }
+
     public class ProjectDto
     {
         public List<ClipDto> Clips { get; set; } = new List<ClipDto>();
         public List<TitleDto> Titles { get; set; } = new List<TitleDto>();
+        public MasterSound Master { get; set; } = new MasterSound();
     }
 
     /// <summary>Mobile app (CutKaro Mobile) ki sarni: same naam, same asar.</summary>
@@ -110,13 +128,27 @@ namespace CutKaroNative
 
         public static readonly string[] TitleStyleNames =
         {
-            "Subtitle", "YouTube Yellow", "Big Headline", "Lower Third", "Golden", "Outline", "Big Emoji"
+            "Subtitle", "YouTube Yellow", "Big Headline", "Lower Third", "Golden", "Outline", "Big Emoji", "News Ticker (chalti patti)"
         };
-        public static readonly uint[] TitleFg = { 0xFFFFFFFF, 0xFFFFEB3B, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFD54F, 0xFFFFFFFF, 0xFFFFFFFF };
-        public static readonly uint[] TitleBg = { 0xAA000000, 0xCC000000, 0xDDD50000, 0xDDFF6F00, 0x99000000, 0x00000000, 0x00000000 };
-        public static readonly double[] TitleSize = { 54, 60, 84, 52, 76, 64, 220 };
-        public static readonly bool[] TitleBold = { false, true, true, true, true, true, false };
-        public static readonly int[] TitlePos = { 0, 0, 1, 2, 3, 0, 3 };        // 0 neeche, 1 upar, 2 neeche-baayen, 3 beech me
-        public static readonly bool[] TitleOutline = { false, false, false, false, false, true, false };
+        public static readonly uint[] TitleFg = { 0xFFFFFFFF, 0xFFFFEB3B, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFD54F, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF };
+        public static readonly uint[] TitleBg = { 0xAA000000, 0xCC000000, 0xDDD50000, 0xDDFF6F00, 0x99000000, 0x00000000, 0x00000000, 0xF0B71C1C };
+        public static readonly double[] TitleSize = { 54, 60, 84, 52, 76, 64, 220, 50 };
+        public static readonly bool[] TitleBold = { false, true, true, true, true, true, false, true };
+        public static readonly int[] TitlePos = { 0, 0, 1, 2, 3, 0, 3, 0 };        // 0 neeche, 1 upar, 2 neeche-baayen, 3 beech me
+        public static readonly bool[] TitleOutline = { false, false, false, false, false, true, false, false };
+
+        public const int TickerStyle = 7;
+
+        public static readonly string[] MasterPresetNames = { "Off", "Studio Voice", "Deep Bass", "Cinema", "Podcast", "Bright & Loud" };
+        // [bass, treble, clarity, echo, loud(0/1)]  (yeh meri taraf se tay kiye mool-maan hain; slider se badal sakte ho)
+        public static readonly double[][] MasterPresets =
+        {
+            new double[] { 0, 0, 0, 0, 0 },
+            new double[] { 3, 2, 4, 0, 1 },
+            new double[] { 10, 0, 0, 0, 1 },
+            new double[] { 6, 3, 2, 0.15, 0 },
+            new double[] { 2, 1, 6, 0, 1 },
+            new double[] { 4, 6, 3, 0, 1 }
+        };
     }
 }

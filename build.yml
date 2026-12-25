@@ -1,0 +1,47 @@
+name: Build CutKaro Native
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Publish (self-contained)
+        run: dotnet publish CutKaroNative.csproj -c Release -r win-x64 --self-contained true -o out
+
+      - name: Check libvlc is bundled
+        shell: pwsh
+        run: |
+          if (!(Test-Path out/libvlc)) { Write-Error "libvlc folder missing from output" }
+
+      # CHHOTA update: sirf hamari apni files (1 MB se kam). Purane folder me upar se copy kar do.
+      - name: Make small update
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path small | Out-Null
+          Get-ChildItem out -File | Where-Object { $_.Name -like 'CutKaroNative*' -or $_.Name -like 'LibVLCSharp*' } | Copy-Item -Destination small
+          Get-ChildItem small | Select-Object Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 1-SMALL-update-only
+          path: small/**
+          retention-days: 7
+
+      # POORA (200 MB): sirf haath se "Run workflow" dabane par banta hai
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: 2-FULL-big
+          path: out/**
+          retention-days: 1

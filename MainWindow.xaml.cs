@@ -50,6 +50,7 @@ namespace CutKaroNative
         private int _selTitle = -1;
         private bool _updatingPanel;
         private bool _panelDirty = true;
+        private MasterSound _master = new MasterSound();
         private readonly Dictionary<string, float[]> _peaks = new Dictionary<string, float[]>();
         private readonly HashSet<string> _peakFail = new HashSet<string>();
         private readonly DispatcherTimer _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(30) };
@@ -84,6 +85,7 @@ namespace CutKaroNative
             LookBox.ItemsSource = Tables.LookNames;
             TransBox.ItemsSource = Tables.TransNames;
             TitleStyleBox.ItemsSource = Tables.TitleStyleNames;
+            MasterPresetBox.ItemsSource = Tables.MasterPresetNames;
             RotBox.ItemsSource = new string[] { "Seedha (0)", "90 degree", "180 degree", "270 degree" };
             Core.Initialize();
             _libVLC = new LibVLC("--file-caching=600");
@@ -1077,7 +1079,7 @@ namespace CutKaroNative
                     hasAudio[pp] = await Task.Run(() => HasAudioStream(pp));
                 }
 
-                plan = ExportBuilder.Build(clips, titles, hasAudio, W, H, fit, preview, outPath, System.IO.Path.GetTempPath());
+                plan = ExportBuilder.Build(clips, titles, hasAudio, W, H, fit, preview, outPath, System.IO.Path.GetTempPath(), _master);
                 if (plan.Args.Length > 30000)
                 {
                     NameText.Text = "Bahut zyada clip hain (" + clips.Count + "): do hisson me export karo.";
@@ -1200,8 +1202,10 @@ namespace CutKaroNative
                 dto.Clips.Add(new ClipDto
                 {
                     Path = c.Path, Src = c.Src, In = c.In, Out = c.Out, Speed = c.Speed, Vol = c.Vol, Mute = c.Mute,
-                    Look = c.Look, LookK = c.LookK, Zoom = c.Zoom, Rot = c.Rot, Flip = c.Flip, Mask = c.Mask, Trans = c.Trans
+                    Look = c.Look, LookK = c.LookK, Zoom = c.Zoom, Rot = c.Rot, Flip = c.Flip, Mask = c.Mask, Trans = c.Trans,
+                    FadeIn = c.FadeIn, FadeOut = c.FadeOut, Lut = c.Lut
                 });
+            dto.Master = _master;
             foreach (var t in _titles)
                 dto.Titles.Add(new TitleDto { Text = t.Text, Start = t.Start, Dur = t.Dur, Style = t.Style });
             File.WriteAllText(dlg.FileName, JsonSerializer.Serialize(dto, new JsonSerializerOptions { WriteIndented = true }));
@@ -1238,12 +1242,15 @@ namespace CutKaroNative
                     Src = d.Src, In = d.In, Out = d.Out,
                     Speed = d.Speed <= 0 ? 1.0 : d.Speed, Vol = d.Vol, Mute = d.Mute,
                     Look = d.Look, LookK = d.LookK, Zoom = d.Zoom < 1 ? 1.0 : d.Zoom,
-                    Rot = d.Rot, Flip = d.Flip, Mask = d.Mask, Trans = d.Trans
+                    Rot = d.Rot, Flip = d.Flip, Mask = d.Mask, Trans = d.Trans,
+                    FadeIn = d.FadeIn, FadeOut = d.FadeOut, Lut = d.Lut
                 });
             }
             if (dto.Titles != null)
                 foreach (var t in dto.Titles)
                     _titles.Add(new TitleItem { Text = t.Text, Start = t.Start, Dur = t.Dur, Style = t.Style });
+            if (dto.Master != null) _master = dto.Master;
+            RefreshMasterUi();
             _sel = _clips.Count > 0 ? 0 : -1;
             _selTitle = -1;
             _seqNow = 0;
@@ -1270,6 +1277,8 @@ namespace CutKaroNative
             SpeedTx.Text = SpeedSl.Value.ToString("0.00", CultureInfo.InvariantCulture) + "x";
             LookKTx.Text = ((int)Math.Round(LookKSl.Value * 100)) + "%";
             ClipZoomTx.Text = ClipZoomSl.Value.ToString("0.00", CultureInfo.InvariantCulture) + "x";
+            FadeInTx.Text = FadeInSl.Value.ToString("0.0", CultureInfo.InvariantCulture) + "s";
+            FadeOutTx.Text = FadeOutSl.Value.ToString("0.0", CultureInfo.InvariantCulture) + "s";
         }
 
         private void RefreshPanel()
@@ -1292,6 +1301,9 @@ namespace CutKaroNative
                 LookBox.SelectedIndex = c.Look;
                 LookKSl.Value = c.LookK;
                 ClipZoomSl.Value = c.Zoom;
+                FadeInSl.Value = c.FadeIn;
+                FadeOutSl.Value = c.FadeOut;
+                LutTx.Text = string.IsNullOrEmpty(c.Lut) ? "LUT nahi" : System.IO.Path.GetFileName(c.Lut);
                 RotBox.SelectedIndex = Math.Max(0, Math.Min(3, c.Rot / 90));
                 FlipCk.IsChecked = c.Flip;
                 MaskCk.IsChecked = c.Mask == 1;
@@ -1316,6 +1328,8 @@ namespace CutKaroNative
             c.Look = Math.Max(0, LookBox.SelectedIndex);
             c.LookK = LookKSl.Value;
             c.Zoom = ClipZoomSl.Value;
+            c.FadeIn = Math.Round(FadeInSl.Value * 10.0) / 10.0;
+            c.FadeOut = Math.Round(FadeOutSl.Value * 10.0) / 10.0;
             c.Rot = Math.Max(0, RotBox.SelectedIndex) * 90;
             c.Flip = FlipCk.IsChecked == true;
             c.Mask = MaskCk.IsChecked == true ? 1 : 0;
@@ -1413,6 +1427,147 @@ namespace CutKaroNative
             RebuildTimeline();
         }
 
+        // ---------------------------------------------------------------- naye kaam: copy, baayen/daayen hatao, LUT, Master Sound
+
+        private void CutSide(bool left)
+        {
+            if (_clips.Count == 0) return;
+            double local;
+            int idx = IndexAt(_seqNow, out local);
+            if (idx < 0) return;
+            var c = _clips[idx];
+            if (local < 0.1 || local > c.Len - 0.1) { NameText.Text = "Lal lakeer clip ke beech me rakho"; return; }
+            PushUndo();
+            if (left)
+            {
+                c.In += local;
+                _seqNow = ClipStart(idx);
+            }
+            else
+            {
+                c.Out = c.In + local;
+                _seqNow = ClipStart(idx) + c.Len;
+            }
+            _sel = idx;
+            StopPlayer();
+            RebuildTimeline();
+        }
+
+        private void OnDelLeft(object sender, RoutedEventArgs e)
+        {
+            CutSide(true);
+        }
+
+        private void OnDelRight(object sender, RoutedEventArgs e)
+        {
+            CutSide(false);
+        }
+
+        private void OnCopyClip(object sender, RoutedEventArgs e)
+        {
+            if (_sel < 0 || _sel >= _clips.Count) return;
+            PushUndo();
+            var b = _clips[_sel].Clone();
+            b.Trans = 0;
+            _clips.Insert(_sel + 1, b);
+            _sel++;
+            StopPlayer();
+            _seqNow = ClipStart(_sel);
+            RebuildTimeline();
+        }
+
+        private void OnLutPick(object sender, RoutedEventArgs e)
+        {
+            if (_sel < 0 || _sel >= _clips.Count) return;
+            var dlg = new OpenFileDialog { Filter = "LUT (.cube)|*.cube|All files|*.*" };
+            if (dlg.ShowDialog() != true) return;
+            PushUndo();
+            _clips[_sel].Lut = dlg.FileName;
+            RebuildTimeline();
+            NameText.Text = "LUT laga: " + System.IO.Path.GetFileName(dlg.FileName) + " (Effects Preview me dikhega)";
+        }
+
+        private void OnLutClear(object sender, RoutedEventArgs e)
+        {
+            if (_sel < 0 || _sel >= _clips.Count) return;
+            PushUndo();
+            _clips[_sel].Lut = null;
+            RebuildTimeline();
+        }
+
+        private void OnLutAll(object sender, RoutedEventArgs e)
+        {
+            if (_sel < 0 || _sel >= _clips.Count) return;
+            PushUndo();
+            string lut = _clips[_sel].Lut;
+            foreach (var c in _clips) c.Lut = lut;
+            RebuildTimeline();
+            NameText.Text = "Yahi LUT sab " + _clips.Count + " clips par laga diya";
+        }
+
+        private void UpdateMasterLabels()
+        {
+            MBassTx.Text = MBassSl.Value.ToString("0.0", CultureInfo.InvariantCulture) + " dB";
+            MTrebleTx.Text = MTrebleSl.Value.ToString("0.0", CultureInfo.InvariantCulture) + " dB";
+            MClarityTx.Text = MClaritySl.Value.ToString("0.0", CultureInfo.InvariantCulture) + " dB";
+            MEchoTx.Text = MEchoSl.Value.ToString("0.00", CultureInfo.InvariantCulture);
+        }
+
+        private void RefreshMasterUi()
+        {
+            _updatingPanel = true;
+            try
+            {
+                MBassSl.Value = _master.Bass;
+                MTrebleSl.Value = _master.Treble;
+                MClaritySl.Value = _master.Clarity;
+                MEchoSl.Value = _master.Echo;
+                MLoudCk.IsChecked = _master.Loud;
+                UpdateMasterLabels();
+            }
+            finally
+            {
+                _updatingPanel = false;
+            }
+        }
+
+        private void ReadMaster()
+        {
+            _master.Bass = MBassSl.Value;
+            _master.Treble = MTrebleSl.Value;
+            _master.Clarity = MClaritySl.Value;
+            _master.Echo = MEchoSl.Value;
+            _master.Loud = MLoudCk.IsChecked == true;
+            UpdateMasterLabels();
+        }
+
+        private void OnMasterSlider(object sender, RoutedPropertyChangedEventArgs<double> e)
+        {
+            if (_updatingPanel) return;
+            ReadMaster();
+        }
+
+        private void OnMasterCheck(object sender, RoutedEventArgs e)
+        {
+            if (_updatingPanel) return;
+            ReadMaster();
+        }
+
+        private void OnMasterPreset(object sender, SelectionChangedEventArgs e)
+        {
+            if (_updatingPanel) return;
+            int i = MasterPresetBox.SelectedIndex;
+            if (i < 0 || i >= Tables.MasterPresets.Length) return;
+            var p = Tables.MasterPresets[i];
+            _master.Bass = p[0];
+            _master.Treble = p[1];
+            _master.Clarity = p[2];
+            _master.Echo = p[3];
+            _master.Loud = p[4] > 0.5;
+            RefreshMasterUi();
+            NameText.Text = "Master Sound: " + Tables.MasterPresetNames[i] + "  (Export / Effects Preview me sunai dega)";
+        }
+
         private void OnVolume(object sender, RoutedPropertyChangedEventArgs<double> e)
         {
             if (_pl[0] == null || _pl[1] == null) return;
@@ -1433,6 +1588,8 @@ namespace CutKaroNative
             if (e.Key == Key.Space) { OnPlayPause(null, null); e.Handled = true; }
             else if (e.Key == Key.S) { OnSplit(null, null); e.Handled = true; }
             else if (e.Key == Key.Delete) { OnDelete(null, null); e.Handled = true; }
+            else if (e.Key == Key.Q) { CutSide(true); e.Handled = true; }
+            else if (e.Key == Key.W) { CutSide(false); e.Handled = true; }
         }
 
         // ---------------------------------------------------------------- UI refresh
