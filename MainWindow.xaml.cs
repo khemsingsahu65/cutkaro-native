@@ -50,6 +50,10 @@ namespace CutKaroNative
         private int _selTitle = -1;
         private bool _updatingPanel;
         private bool _panelDirty = true;
+        private long _loadTick;          // clip kab load hua (TickCount)
+        private double _loadOff;         // load karte samay clip ke andar ka shuruaati hissa (seconds)
+        private bool _timeRel;           // VLC ka samay clip ke shuru se ginta hai (True) ya poori file se (False)
+        private bool _timeModeKnown;
         private MasterSound _master = new MasterSound();
         private readonly Dictionary<string, float[]> _peaks = new Dictionary<string, float[]>();
         private readonly HashSet<string> _peakFail = new HashSet<string>();
@@ -113,14 +117,16 @@ namespace CutKaroNative
 
             // EndReached VLC ke apne thread par aata hai; wahan se player ko seedha mat chhuo.
             // Sirf wahi player gina jata hai jo abhi chal raha hai.
-            foreach (var pl in _pl)
+            // dhyan: LibVLCSharp "sender" me player nahi, uska event-manager deta hai, isliye sender se pehchaan nahi hoti.
+            // Har player ke liye apna number (0 ya 1) pakad kar rakhte hain; sirf wahi gina jata hai jo abhi chal raha hai.
+            for (int pi = 0; pi < 2; pi++)
             {
-                pl.EndReached += (s, e) =>
+                int playerIndex = pi;
+                _pl[playerIndex].EndReached += (s, e) =>
                 {
-                    object sender = s;
                     ThreadPool.QueueUserWorkItem(_ => Dispatcher.BeginInvoke(new Action(() =>
                     {
-                        if (ReferenceEquals(sender, _mp)) AdvanceOnce();
+                        if (playerIndex == _ai) AdvanceOnce();
                     })));
                 };
             }
@@ -270,6 +276,10 @@ namespace CutKaroNative
             _cur = idx;
             _advancing = false;
             _atEnd = false;
+            _loadTick = Environment.TickCount64;
+            _loadOff = local;
+            _timeModeKnown = false;
+            _timeRel = false;
             try { Standby.Stop(); } catch { }
             _preIdx = -1;
             _pnl[_ai].BringToFront();
@@ -304,6 +314,10 @@ namespace CutKaroNative
             _advancing = false;
             _atEnd = false;
             _seqNow = ClipStart(next);
+            _loadTick = Environment.TickCount64;
+            _loadOff = 0;
+            _timeModeKnown = false;
+            _timeRel = false;
             // purane player ko peeche band karo (UI ko na roke), phir uske baad wale clip ko taiyar karo
             ThreadPool.QueueUserWorkItem(_ =>
             {
@@ -1605,7 +1619,15 @@ namespace CutKaroNative
             {
                 var c = _clips[_cur];
                 double t = _mp.Time / 1000.0;
-                double local = (c.In > 1.0 && t < c.In - 0.5) ? t : t - c.In; // VLC absolute time deta hai; zaroorat par relative bhi sambhal leta hun
+                // VLC samay poori file se de raha hai ya clip ke shuru se? Pehli baar chalte hi pehchan lo.
+                if (!_timeModeKnown && _mp.IsPlaying && t > 0.05)
+                {
+                    double expAbs = c.In + _loadOff;
+                    double expRel = _loadOff;
+                    _timeRel = Math.Abs(t - expRel) < Math.Abs(t - expAbs);
+                    _timeModeKnown = true;
+                }
+                double local = _timeRel ? t : t - c.In;
                 local = Math.Max(0, Math.Min(c.Len, local));
                 if (_mp.IsPlaying || _mp.State == VLCState.Paused)
                     _seqNow = ClipStart(_cur) + local;
@@ -1614,6 +1636,13 @@ namespace CutKaroNative
                 // agla clip taiyar ho to thoda pehle (0.06 s) badal do taaki beech me khaali jagah na bane
                 double lead = (_cur + 1 < _clips.Count && _preIdx == _cur + 1) ? 0.06 : 0.03;
                 if (_mp.IsPlaying && !_advancing && local >= c.Len - lead)
+                    AdvanceOnce();
+
+                // aakhri suraksha: agar clip poori lambai + 1 sec se zyada pehle ho chuka aur player ruk chuka hai,
+                // to (VLC ka "khatam" ka sanket na aaye tab bhi) agle clip par chalo
+                var stt = _mp.State;
+                if (!_advancing && !_atEnd && (stt == VLCState.Ended || stt == VLCState.Stopped)
+                    && Environment.TickCount64 - _loadTick > (long)((c.Len + 1.0) * 1000.0))
                     AdvanceOnce();
             }
             UpdatePlayhead(_mp.IsPlaying);
