@@ -95,8 +95,10 @@ namespace CutKaroNative
             _libVLC = new LibVLC("--file-caching=600");
             _pl[0] = new VlcPlayer(_libVLC);
             _pl[1] = new VlcPlayer(_libVLC);
+            // Windows par VLC ki awaaz poore program ki ek hi saajhi awaaz hoti hai (audio session),
+            // isliye kisi bhi player ki awaaz 0 NAHI karni: warna poore ऐप ki awaaz band ho jati hai.
             _pl[0].Volume = 80;
-            _pl[1].Volume = 0;
+            _pl[1].Volume = 80;
 
             // video ki asli Windows surface: ek hi host ke andar do panel (do player ke liye), jo upar hai wahi dikhta hai
             var host = new System.Windows.Forms.Integration.WindowsFormsHost();
@@ -295,8 +297,7 @@ namespace CutKaroNative
             _preIdx = -1;
             if (i < 0 || i >= _clips.Count) return;
             var sb = Standby;
-            PlayInto(sb, _clips[i], 0, false);
-            sb.Volume = 0;
+            PlayInto(sb, _clips[i], 0, false);   // pause me khulta hai, isliye awaaz nahi aati
             _preIdx = i;
         }
 
@@ -307,7 +308,6 @@ namespace CutKaroNative
             nextP.Volume = VolNow();
             nextP.Play();                          // pause se seedha chalu: koi nayi file nahi kholni
             _pnl[1 - _ai].BringToFront();          // naye clip ki surface upar
-            prevP.Volume = 0;
             _ai = 1 - _ai;
             _cur = next;
             _preIdx = -1;
@@ -1585,7 +1585,9 @@ namespace CutKaroNative
         private void OnVolume(object sender, RoutedPropertyChangedEventArgs<double> e)
         {
             if (_pl[0] == null || _pl[1] == null) return;
-            _mp.Volume = (int)VolSlider.Value;   // standby chuppi me hi rehta hai
+            int v = (int)VolSlider.Value;       // dono player par ek jaisi
+            _pl[0].Volume = v;
+            _pl[1].Volume = v;
         }
 
         private void OnKey(object sender, KeyEventArgs e)
